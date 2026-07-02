@@ -562,6 +562,21 @@ async def cdp_fetch(
             try:
                 solution = await solve_cloudflare(page_url, flaresolverr_url)
                 cf_cookies = solution.get("cookies", [])
+                fs_user_agent = solution.get("user_agent", "")
+                
+                # CRITICAL: Cloudflare validates cf_clearance against the exact
+                # User-Agent that requested it. Vivaldi/Chromium's real UA
+                # (e.g. Chrome/146) almost always differs from FlareSolverr's
+                # bundled headless Chrome (e.g. Chrome/148) by a version or
+                # two — that mismatch alone makes CF ignore the injected
+                # cookie and keep showing "Just a moment...". Force this
+                # tab's outgoing UA to match before navigating.
+                if fs_user_agent:
+                    await client.send_command("Network.setUserAgentOverride", {
+                        "userAgent": fs_user_agent,
+                    })
+                    print(f"✓ Overrode User-Agent to match FlareSolverr: {fs_user_agent[:60]}...")
+                
                 for cookie in cf_cookies:
                     try:
                         await client.send_command("Network.setCookie", {
