@@ -49,6 +49,7 @@ class CDPClient:
         self.msg_id = 0
         self.pending_responses = {}
         self.events = []
+        self.lock = asyncio.Lock()  # Serialize WebSocket access
     
     async def connect(self):
         """Connect to CDP WebSocket."""
@@ -61,35 +62,36 @@ class CDPClient:
     
     async def send_command(self, method: str, params: dict = None, timeout: float = 10.0) -> dict:
         """Send a CDP command and wait for response."""
-        if not self.ws:
-            raise RuntimeError("Not connected to CDP")
-        
-        self.msg_id += 1
-        msg_id = self.msg_id
-        
-        cmd = {"id": msg_id, "method": method}
-        if params:
-            cmd["params"] = params
-        
-        await self.ws.send(json.dumps(cmd))
-        
-        # Wait for response with matching id
-        start = asyncio.get_event_loop().time()
-        while asyncio.get_event_loop().time() - start < timeout:
-            try:
-                # Try to read a message (non-blocking via timeout)
-                msg_text = await asyncio.wait_for(self.ws.recv(), timeout=0.1)
-                msg = json.loads(msg_text)
-                
-                if msg.get("id") == msg_id:
-                    return msg.get("result", {})
-                elif "method" in msg:
-                    # It's an event, save it
-                    self.events.append(msg)
-            except asyncio.TimeoutError:
-                continue
-        
-        raise TimeoutError(f"CDP command {method} timed out")
+        async with self.lock:  # Serialize WebSocket access
+            if not self.ws:
+                raise RuntimeError("Not connected to CDP")
+            
+            self.msg_id += 1
+            msg_id = self.msg_id
+            
+            cmd = {"id": msg_id, "method": method}
+            if params:
+                cmd["params"] = params
+            
+            await self.ws.send(json.dumps(cmd))
+            
+            # Wait for response with matching id
+            start = asyncio.get_event_loop().time()
+            while asyncio.get_event_loop().time() - start < timeout:
+                try:
+                    # Try to read a message (non-blocking via timeout)
+                    msg_text = await asyncio.wait_for(self.ws.recv(), timeout=0.1)
+                    msg = json.loads(msg_text)
+                    
+                    if msg.get("id") == msg_id:
+                        return msg.get("result", {})
+                    elif "method" in msg:
+                        # It's an event, save it
+                        self.events.append(msg)
+                except asyncio.TimeoutError:
+                    continue
+            
+            raise TimeoutError(f"CDP command {method} timed out")
     
     async def drain_events(self) -> list:
         """Drain all pending events from the WebSocket."""
