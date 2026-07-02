@@ -386,66 +386,75 @@ async def capture_segments_via_fetch(
 
 
 async def download_segments_via_cdp(client: CDPClient, segments: list, output: Path) -> None:
-    """Download segments via CDP Runtime.evaluate fetch() and concat with ffmpeg."""
+    """Download segments via single JS script that fetches all in parallel."""
     import aiofiles
-    from tqdm import tqdm
     
     temp_dir = Path(tempfile.mkdtemp(prefix="darkdm_"))
-    print(f"📥 Downloading {len(segments)} segments via CDP fetch()...")
+    print(f"📥 Downloading {len(segments)} segments via browser-side parallel fetch...")
     
-    async def fetch_one(i, url):
-        """Fetch segment via Runtime.evaluate fetch() in page context."""
-        seg_path = temp_dir / f"seg_{i:05d}.ts"
+    # Build JS that fetches all segments in parallel (batches of 20)
+    js = f"""
+    (async () => {{
+        const urls = {json.dumps(segments)};
+        const results = [];
+        const batchSize = 20;
         
-        js = f"""
-        (async () => {{
-            try {{
-                const r = await fetch({json.dumps(url)}, {{ credentials: 'include', mode: 'no-cors' }});
-                const ab = await r.arrayBuffer();
-                const u8 = new Uint8Array(ab);
-                let bin = '';
-                for (let i = 0; i < u8.length; i += 0x8000) {{
-                    const chunk = u8.subarray(i, Math.min(i + 0x8000, u8.length));
-                    bin += String.fromCharCode.apply(null, chunk);
+        for (let i = 0; i < urls.length; i += batchSize) {{
+            const batch = urls.slice(i, Math.min(i + batchSize, urls.length));
+            const promises = batch.map(async (url, idx) => {{
+                try {{
+                    const r = await fetch(url, {{ credentials: 'include', mode: 'no-cors' }});
+                    const ab = await r.arrayBuffer();
+                    const u8 = new Uint8Array(ab);
+                    let bin = '';
+                    for (let j = 0; j < u8.length; j += 0x8000) {{
+                        const chunk = u8.subarray(j, Math.min(j + 0x8000, u8.length));
+                        bin += String.fromCharCode.apply(null, chunk);
+                    }}
+                    return {{ idx: i + idx, ok: true, body: btoa(bin) }};
+                }} catch (e) {{
+                    return {{ idx: i + idx, ok: false, error: String(e) }};
                 }}
-                return {{ ok: true, body: btoa(bin) }};
-            }} catch (e) {{
-                return {{ ok: false, error: String(e) }};
-            }}
-        }})()
-        """
-        
-        try:
-            result = await client.send_command("Runtime.evaluate", {
-                "expression": js,
-                "awaitPromise": True,
-                "returnByValue": True,
-            }, timeout=30)
+            }});
+            const batchResults = await Promise.all(promises);
+            results.push(...batchResults);
             
-            value = result.get("result", {}).get("value", {})
-            if value.get("ok"):
-                body_b64 = value.get("body", "")
-                if body_b64:
-                    async with aiofiles.open(seg_path, "wb") as f:
-                        await f.write(base64.b64decode(body_b64))
-                    return seg_path
-        except Exception as e:
-            print(f"  Segment {i} error: {e}")
-        return None
+            // Progress update
+            if (results.length % 100 === 0) {{
+                console.log(`Downloaded ${{results.length}}/${{urls.length}}`);
+            }}
+        }}
+        
+        return {{ ok: true, segments: results }};
+    }})()
+    """
     
-    # Download segments with limited concurrency
+    print("  Executing browser-side fetch (this may take 2-5 minutes)...")
+    result = await client.send_command("Runtime.evaluate", {
+        "expression": js,
+        "awaitPromise": True,
+        "returnByValue": True,
+    }, timeout=600)  # 10 minutes max
+    
+    value = result.get("result", {}).get("value", {})
+    if not value.get("ok"):
+        raise RuntimeError("Browser-side fetch failed")
+    
+    segment_results = value.get("segments", [])
+    print(f"✓ Browser fetched {len(segment_results)}/{len(segments)} segments")
+    
+    # Write segments to disk
+    print("💾 Writing segments to disk...")
     segment_files = []
-    semaphore = asyncio.Semaphore(4)  # Max 4 concurrent
-    
-    async def fetch_with_sem(i, url):
-        async with semaphore:
-            return await fetch_one(i, url)
-    
-    tasks = [fetch_with_sem(i, url) for i, url in enumerate(segments)]
-    for coro in tqdm(asyncio.as_completed(tasks), total=len(tasks), desc="Downloading"):
-        result = await coro
-        if result:
-            segment_files.append(result)
+    for seg in segment_results:
+        if seg.get("ok"):
+            idx = seg["idx"]
+            body_b64 = seg.get("body", "")
+            if body_b64:
+                seg_path = temp_dir / f"seg_{idx:05d}.ts"
+                async with aiofiles.open(seg_path, "wb") as f:
+                    await f.write(base64.b64decode(body_b64))
+                segment_files.append(seg_path)
     
     segment_files.sort()
     print(f"✓ Downloaded {len(segment_files)}/{len(segments)} segments")
