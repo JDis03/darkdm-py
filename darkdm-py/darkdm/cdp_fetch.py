@@ -557,18 +557,33 @@ async def cdp_fetch(
             await client.send_command("Page.navigate", {"url": page_url})
             await asyncio.sleep(8)  # Wait for page + CF
         else:
-            # Reload page to capture M3U8 from scratch
+            # Reload page to capture a FRESH M3U8 (tokens expire fast).
+            # IMPORTANT: do NOT pass ignoreCache=True — a hard reload re-runs
+            # Cloudflare's bot-check heuristics and can re-trigger a fresh
+            # "Just a moment..." challenge even on a tab that already passed
+            # CF once. A normal (cached) reload still re-executes the page's
+            # JS, which is what re-requests a fresh signed M3U8 URL.
             print(f"🔄 Reloading page to capture M3U8...")
-            await client.send_command("Page.reload", {"ignoreCache": True})
+            await client.send_command("Page.reload", {"ignoreCache": False})
             await asyncio.sleep(5)  # Wait for page to load
         
-        # Enable Fetch BEFORE clicking play (so we capture segments from the start)
-        await client.send_command("Fetch.enable", {
-            "patterns": [
-                {"urlPattern": "*.ts*", "requestStage": "Response"},
-                {"urlPattern": "*.m4s*", "requestStage": "Response"},
-            ]
-        })
+        # Safety net: if navigate/reload re-triggered a CF challenge,
+        # wait for it to clear instead of failing later with a confusing
+        # "no M3U8 captured" error.
+        start = asyncio.get_event_loop().time()
+        while asyncio.get_event_loop().time() - start < 45:
+            try:
+                result = await client.send_command("Runtime.evaluate", {
+                    "expression": "document.title"
+                })
+                title = result.get("result", {}).get("value", "")
+            except Exception:
+                title = ""
+            if "Just a moment" in title or "Cloudflare" in title:
+                print(f"  ⏳ Cloudflare challenge active, waiting... ({int(asyncio.get_event_loop().time() - start)}s)")
+                await asyncio.sleep(2)
+            else:
+                break
         
         # Wait a bit for player to initialize
         await asyncio.sleep(2)
