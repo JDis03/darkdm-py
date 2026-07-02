@@ -518,9 +518,9 @@ async def cdp_fetch(
         # Enable Network domain to capture M3U8
         await client.send_command("Network.enable")
         
-        # Navigate if not on the right page
+        # Navigate if not on the exact page
         current_url = best_tab.get("url", "")
-        if page_url not in current_url and page_host not in current_url:
+        if page_url not in current_url:
             print(f"🌐 Navigating to {page_url}...")
             await client.send_command("Page.navigate", {"url": page_url})
             await asyncio.sleep(8)  # Wait for page + CF
