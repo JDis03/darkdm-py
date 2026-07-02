@@ -529,65 +529,22 @@ class DarkDM:
 # ─── CLI ─────────────────────────────────────────────────────
 
 def main():
-    p = argparse.ArgumentParser(
-        description="DarkDM — Fast HLS downloader",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Examples:
-  darkdm-py https://lamovie.org/peliculas/12-monos-1995/
-  darkdm-py <url> -w 32 -o ~/Videos
-  darkdm-py <url> --clean               # force re-download
-  darkdm-py <url> --keep                # keep temp files for debugging
-
-Cloudflare sites (pelisjuanita, etc.):
-  # 1. Open Chrome with debug port (one time)
-  google-chrome --remote-debugging-port=9222 &
-  # 2. Single command
-  darkdm-py --cf '<url>'
-  # (or use cached warmup data)
-  darkdm warmup --connect '<url>' && darkdm-py --warmup '<url>'
-
-CDP-based segment capture (for existing Chrome tab):
-  # 1. Open Chrome with debug port
-  google-chrome --remote-debugging-port=9222 &
-  # 2. Navigate to page in Chrome, let it load
-  # 3. Run darkdm-py cdp-fetch
-  darkdm-py cdp-fetch <m3u8-url> -o output.mp4 --page-url <page-url>
-        """,
-    )
-    
-    # Subcommands
-    subparsers = p.add_subparsers(dest="command", help="Command to run")
-    
-    # Main download command (default)
-    p.add_argument("url", nargs="?", help="URL to download")
-    p.add_argument("-w", "--workers", type=int, default=16,
-                   help="Parallel workers (default: 16)")
-    p.add_argument("-o", "--output", default="~/Descargas/DarkDM",
-                   help="Output directory (default: ~/Descargas/DarkDM)")
-    p.add_argument("--keep", action="store_true",
-                   help="Keep temp files after download (debug)")
-    p.add_argument("--clean", action="store_true",
-                   help="Remove cached segments and re-download everything")
-    p.add_argument("--warmup", action="store_true",
-                   help="Read manifests from darkdm warmup cache (skip capture.js)")
-    p.add_argument("--cf", action="store_true",
-                   help="Auto-handle Cloudflare via Chrome CDP warmup")
-    
-    # CDP-fetch subcommand
-    cdp_parser = subparsers.add_parser("cdp-fetch", help="Capture segments via Chrome CDP")
-    cdp_parser.add_argument("page_url", help="Page URL to navigate to")
-    cdp_parser.add_argument("-o", "--output", required=True, help="Output MP4 file")
-    cdp_parser.add_argument("--cdp-port", type=int, default=9222, help="CDP port (default: 9222)")
-    cdp_parser.add_argument("--no-auto-click", action="store_true", help="Don't auto-click play button")
-    cdp_parser.add_argument("--warmup", action="store_true", help="Use darkdm warmup manifests (for CF sites)")
-    cdp_parser.add_argument("--no-flaresolverr", action="store_true", help="Don't use FlareSolverr for CF bypass")
-    cdp_parser.add_argument("--flaresolverr-url", default="http://localhost:8191/v1", help="FlareSolverr API URL")
-    
-    args = p.parse_args()
-    
-    # Handle cdp-fetch subcommand
-    if args.command == "cdp-fetch":
+    # ── Manual dispatch for "cdp-fetch" subcommand ──────────────────
+    # NOTE: argparse subparsers CANNOT coexist with a top-level optional
+    # positional ("url", nargs="?") — both compete for arg position 1 and
+    # argparse raises "invalid choice" for any URL that isn't "cdp-fetch".
+    # So we branch manually on sys.argv[1] BEFORE building the main parser.
+    if len(sys.argv) > 1 and sys.argv[1] == "cdp-fetch":
+        cdp_p = argparse.ArgumentParser(prog="darkdm-py cdp-fetch",
+                                         description="Capture segments via Chrome CDP")
+        cdp_p.add_argument("page_url", help="Page URL to navigate to")
+        cdp_p.add_argument("-o", "--output", required=True, help="Output MP4 file")
+        cdp_p.add_argument("--cdp-port", type=int, default=9222, help="CDP port (default: 9222)")
+        cdp_p.add_argument("--no-auto-click", action="store_true", help="Don't auto-click play button")
+        cdp_p.add_argument("--warmup", action="store_true", help="Use darkdm warmup manifests (for CF sites)")
+        cdp_p.add_argument("--no-flaresolverr", action="store_true", help="Don't use FlareSolverr for CF bypass")
+        cdp_p.add_argument("--flaresolverr-url", default="http://localhost:8191/v1", help="FlareSolverr API URL")
+        args = cdp_p.parse_args(sys.argv[2:])
         try:
             # If --warmup, load manifests from darkdm warmup directory
             if args.warmup:
@@ -615,7 +572,48 @@ CDP-based segment capture (for existing Chrome tab):
             sys.exit(1)
         return
     
-    # Default: download command
+    # ── Default: download command ───────────────────────────────────
+    p = argparse.ArgumentParser(
+        description="DarkDM — Fast HLS downloader",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  darkdm-py https://lamovie.org/peliculas/12-monos-1995/
+  darkdm-py <url> -w 32 -o ~/Videos
+  darkdm-py <url> --clean               # force re-download
+  darkdm-py <url> --keep                # keep temp files for debugging
+
+Cloudflare sites (pelisjuanita, etc.):
+  # 1. Open Chrome with debug port (one time)
+  google-chrome --remote-debugging-port=9222 &
+  # 2. Single command
+  darkdm-py --cf '<url>'
+  # (or use cached warmup data)
+  darkdm warmup --connect '<url>' && darkdm-py --warmup '<url>'
+
+CDP-based segment capture (for existing Chrome tab):
+  # 1. Open Chrome with debug port
+  google-chrome --remote-debugging-port=9222 &
+  # 2. Navigate to page in Chrome, let it load
+  # 3. Run darkdm-py cdp-fetch
+  darkdm-py cdp-fetch <page-url> -o output.mp4
+        """,
+    )
+    p.add_argument("url", nargs="?", help="URL to download")
+    p.add_argument("-w", "--workers", type=int, default=16,
+                   help="Parallel workers (default: 16)")
+    p.add_argument("-o", "--output", default="~/Descargas/DarkDM",
+                   help="Output directory (default: ~/Descargas/DarkDM)")
+    p.add_argument("--keep", action="store_true",
+                   help="Keep temp files after download (debug)")
+    p.add_argument("--clean", action="store_true",
+                   help="Remove cached segments and re-download everything")
+    p.add_argument("--warmup", action="store_true",
+                   help="Read manifests from darkdm warmup cache (skip capture.js)")
+    p.add_argument("--cf", action="store_true",
+                   help="Auto-handle Cloudflare via Chrome CDP warmup")
+    args = p.parse_args()
+    
     if not args.url:
         p.print_help()
         sys.exit(1)
