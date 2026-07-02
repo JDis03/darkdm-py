@@ -362,35 +362,67 @@ async def capture_segments_via_fetch(
     print(f"✅ Saved to {output_path}")
 
 
-async def download_segments_direct(segments: list, output: Path) -> None:
-    """Download segments directly with aiohttp and concat with ffmpeg."""
+async def download_segments_via_cdp(client: CDPClient, segments: list, output: Path) -> None:
+    """Download segments via CDP Runtime.evaluate fetch() and concat with ffmpeg."""
     import aiofiles
     from tqdm import tqdm
     
     temp_dir = Path(tempfile.mkdtemp(prefix="darkdm_"))
-    print(f"📥 Downloading {len(segments)} segments to {temp_dir}...")
+    print(f"📥 Downloading {len(segments)} segments via CDP fetch()...")
     
-    async def download_one(session, i, url):
+    async def fetch_one(i, url):
+        """Fetch segment via Runtime.evaluate fetch() in page context."""
         seg_path = temp_dir / f"seg_{i:05d}.ts"
+        
+        js = f"""
+        (async () => {{
+            try {{
+                const r = await fetch({json.dumps(url)}, {{ credentials: 'include', mode: 'no-cors' }});
+                const ab = await r.arrayBuffer();
+                const u8 = new Uint8Array(ab);
+                let bin = '';
+                for (let i = 0; i < u8.length; i += 0x8000) {{
+                    const chunk = u8.subarray(i, Math.min(i + 0x8000, u8.length));
+                    bin += String.fromCharCode.apply(null, chunk);
+                }}
+                return {{ ok: true, body: btoa(bin) }};
+            }} catch (e) {{
+                return {{ ok: false, error: String(e) }};
+            }}
+        }})()
+        """
+        
         try:
-            async with session.get(url, timeout=aiohttp.ClientTimeout(total=30)) as resp:
-                if resp.status == 200:
+            result = await client.send_command("Runtime.evaluate", {
+                "expression": js,
+                "awaitPromise": True,
+                "returnByValue": True,
+            }, timeout=30)
+            
+            value = result.get("result", {}).get("value", {})
+            if value.get("ok"):
+                body_b64 = value.get("body", "")
+                if body_b64:
                     async with aiofiles.open(seg_path, "wb") as f:
-                        await f.write(await resp.read())
+                        await f.write(base64.b64decode(body_b64))
                     return seg_path
-                else:
-                    print(f"  Segment {i} failed: HTTP {resp.status}")
         except Exception as e:
             print(f"  Segment {i} error: {e}")
         return None
     
-    async with aiohttp.ClientSession() as session:
-        tasks = [download_one(session, i, url) for i, url in enumerate(segments)]
-        segment_files = []
-        for coro in tqdm(asyncio.as_completed(tasks), total=len(tasks), desc="Downloading"):
-            result = await coro
-            if result:
-                segment_files.append(result)
+    # Download segments with limited concurrency
+    segment_files = []
+    semaphore = asyncio.Semaphore(4)  # Max 4 concurrent
+    
+    async def fetch_with_sem(i, url):
+        async with semaphore:
+            return await fetch_one(i, url)
+    
+    tasks = [fetch_with_sem(i, url) for i, url in enumerate(segments)]
+    for coro in tqdm(asyncio.as_completed(tasks), total=len(tasks), desc="Downloading"):
+        result = await coro
+        if result:
+            segment_files.append(result)
     
     segment_files.sort()
     print(f"✓ Downloaded {len(segment_files)}/{len(segments)} segments")
@@ -486,10 +518,17 @@ async def cdp_fetch(
         # Enable Network domain to capture M3U8
         await client.send_command("Network.enable")
         
-        # Reload page to capture M3U8 from scratch (even if already loaded)
-        print(f"🔄 Reloading page to capture M3U8...")
-        await client.send_command("Page.reload", {"ignoreCache": True})
-        await asyncio.sleep(5)  # Wait for page to load
+        # Navigate if not on the right page
+        current_url = best_tab.get("url", "")
+        if page_url not in current_url and page_host not in current_url:
+            print(f"🌐 Navigating to {page_url}...")
+            await client.send_command("Page.navigate", {"url": page_url})
+            await asyncio.sleep(8)  # Wait for page + CF
+        else:
+            # Reload page to capture M3U8 from scratch
+            print(f"🔄 Reloading page to capture M3U8...")
+            await client.send_command("Page.reload", {"ignoreCache": True})
+            await asyncio.sleep(5)  # Wait for page to load
         
         # Enable Fetch BEFORE clicking play (so we capture segments from the start)
         await client.send_command("Fetch.enable", {
@@ -601,8 +640,8 @@ async def cdp_fetch(
         if not segments:
             raise RuntimeError("No segments found in M3U8")
         
-        # Download segments directly with aiohttp
-        await download_segments_direct(segments, output)
+        # Download segments via CDP fetch()
+        await download_segments_via_cdp(client, segments, output)
     
     finally:
         await client.disconnect()
