@@ -403,9 +403,23 @@ async def download_segments_via_cdp(client: CDPClient, segments: list, output: P
             const batch = urls.slice(i, Math.min(i + batchSize, urls.length));
             const promises = batch.map(async (url, idx) => {{
                 try {{
-                    const r = await fetch(url, {{ credentials: 'include', mode: 'no-cors' }});
+                    // IMPORTANT: do NOT use mode:'no-cors' — that always
+                    // returns an opaque Response whose arrayBuffer() is
+                    // stuck at 0 bytes, so JS can never read the real body
+                    // (looks like success, writes empty files). The site's
+                    // own HLS.js player reads these same segment bytes to
+                    // feed MediaSource, so the CDN must already send valid
+                    // CORS headers — default 'cors' mode works and lets us
+                    // see the real HTTP status too.
+                    const r = await fetch(url, {{ credentials: 'include' }});
+                    if (!r.ok) {{
+                        return {{ idx: i + idx, ok: false, error: `HTTP ${{r.status}}` }};
+                    }}
                     const ab = await r.arrayBuffer();
                     const u8 = new Uint8Array(ab);
+                    if (u8.length === 0) {{
+                        return {{ idx: i + idx, ok: false, error: 'empty body' }};
+                    }}
                     let bin = '';
                     for (let j = 0; j < u8.length; j += 0x8000) {{
                         const chunk = u8.subarray(j, Math.min(j + 0x8000, u8.length));
@@ -441,7 +455,13 @@ async def download_segments_via_cdp(client: CDPClient, segments: list, output: P
         raise RuntimeError("Browser-side fetch failed")
     
     segment_results = value.get("segments", [])
-    print(f"✓ Browser fetched {len(segment_results)}/{len(segments)} segments")
+    ok_count = sum(1 for s in segment_results if s.get("ok"))
+    print(f"✓ Browser fetched {ok_count}/{len(segments)} segments successfully")
+    
+    if ok_count == 0 and segment_results:
+        # Show a sample of errors to diagnose (e.g. all "HTTP 403", all "empty body")
+        sample_errors = [s.get("error", "?") for s in segment_results[:5] if not s.get("ok")]
+        print(f"  Sample errors: {sample_errors}")
     
     # Write segments to disk
     print("💾 Writing segments to disk...")
