@@ -135,6 +135,17 @@ class CDPClient:
         return events
 
 
+# NOTE: the 4 functions below (find_best_tab, capture_m3u8_via_fetch_api,
+# capture_segments_via_fetch, download_segments_via_cdp) are DEAD CODE from
+# earlier failed iterations this session — kept for reference, not called
+# by cdp_fetch() anymore. See STATUS.md for why each was abandoned:
+#   - capture_segments_via_fetch: Fetch.enable + Fetch.requestPaused never
+#     fired for segment URLs (0/641 captured, root cause never found)
+#   - download_segments_via_cdp: page-context fetch() — no-cors gives
+#     unreadable opaque 0-byte bodies; default cors mode gets a real CORS
+#     block (this CDN sends no Access-Control-Allow-Origin)
+# Current working approach: capture_segments_live() below, using CDP
+# Network.getResponseBody instead of page-context fetch().
 async def find_best_tab(client: CDPClient, page_url: str, m3u8_host: str) -> str:
     """Find the best tab to use (priority: m3u8 host > page origin > non-about:blank)."""
     resp = await client.send_command("Target.getTargets")
