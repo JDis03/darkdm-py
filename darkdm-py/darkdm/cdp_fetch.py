@@ -205,6 +205,18 @@ async def capture_m3u8_via_fetch_api(client: CDPClient, m3u8_url: str) -> str:
     return result.get("text", "")
 
 
+def estimate_segment_duration(m3u8_body: str, default: float = 6.0) -> float:
+    """Read the first #EXTINF: value to know how many seconds of video each
+    segment covers — used to compute how far to seek through the timeline."""
+    m = re.search(r"#EXTINF:([\d.]+)", m3u8_body)
+    if m:
+        try:
+            return float(m.group(1))
+        except ValueError:
+            pass
+    return default
+
+
 def parse_m3u8_segments(m3u8_body: str, base_url: str) -> list[str]:
     """Parse M3U8 and return list of segment URLs."""
     segments = []
@@ -383,6 +395,136 @@ async def capture_segments_via_fetch(
     
     print()
     print(f"✅ Saved to {output_path}")
+
+
+async def capture_segments_live(client: CDPClient, segments: list, output: Path,
+                                  segment_duration: float = 10.0) -> None:
+    """
+    Capture .ts/.m4s segments in REAL TIME via Network.getResponseBody, fired
+    immediately when each Network.responseReceived event arrives.
+
+    Why this exists (see INVESTIGATION.md / memory learnings):
+    - Page-context fetch() in 'cors' mode gets a real CORS block on these
+      CDNs (TypeError: Failed to fetch) — no Access-Control-Allow-Origin.
+    - fetch() in 'no-cors' mode "succeeds" but returns an opaque response
+      whose body is always unreadable (0 bytes) — silent data loss.
+    - The ONLY way to read segment bytes is via CDP's Network domain, which
+      reads from the browser's internal network stack and is not subject to
+      page-level CORS. But Chrome only keeps response bodies in memory for
+      ~10s after each response completes, so getResponseBody must be called
+      immediately in reaction to the event, not polled/batched later.
+    - The video player only requests segments as it buffers ahead of the
+      current playhead (a handful at a time), so to capture ALL segments we
+      actively seek the <video> forward through the whole timeline, letting
+      hls.js request+deliver segments near each new position.
+    """
+    import aiofiles
+    
+    temp_dir = Path(tempfile.mkdtemp(prefix="darkdm_"))
+    segment_bodies: dict[str, bytes] = {}
+    segment_url_set = set(segments)
+    stop_capturing = asyncio.Event()
+    
+    async def capture_one(request_id: str, url: str):
+        """Fire-and-forget: grab a response body before Chrome evicts it."""
+        try:
+            resp = await client.send_command("Network.getResponseBody", {"requestId": request_id}, timeout=8)
+            body_b64 = resp.get("body", "")
+            if body_b64:
+                is_b64 = resp.get("base64Encoded", True)
+                body = base64.b64decode(body_b64) if is_b64 else body_b64.encode("utf-8")
+                if len(body) > 0:
+                    segment_bodies[url] = body
+        except Exception:
+            pass  # body already evicted or request failed — acceptable loss, we retry via re-seeking
+    
+    async def event_pump():
+        """Continuously drain CDP events and react to segment responses instantly."""
+        while not stop_capturing.is_set():
+            events = await client.drain_events()
+            for ev in events:
+                if ev.get("method") == "Network.responseReceived":
+                    params = ev["params"]
+                    url = params.get("response", {}).get("url", "")
+                    if url in segment_url_set and url not in segment_bodies:
+                        request_id = params.get("requestId")
+                        asyncio.create_task(capture_one(request_id, url))
+            await asyncio.sleep(0.05)
+    
+    pump_task = asyncio.create_task(event_pump())
+    
+    try:
+        total_duration = len(segments) * segment_duration
+        print(f"⏩ Sweeping playback across ~{total_duration/60:.0f}min timeline to force segment buffering...")
+        
+        # Seek forward in increments smaller than hls.js's typical buffer
+        # window, waiting briefly at each stop for segments near that point
+        # to be requested+delivered+captured.
+        seek_step = 20.0  # seconds of video timeline per seek
+        settle_time = 1.2  # real seconds to wait after each seek
+        t = 0.0
+        last_report = 0
+        while t < total_duration:
+            js = f"""
+            (function() {{
+                const v = document.querySelector('video');
+                if (v) {{ v.currentTime = {t}; if (v.paused) v.play().catch(()=>{{}}); return true; }}
+                return false;
+            }})()
+            """
+            try:
+                await client.send_command("Runtime.evaluate", {"expression": js}, timeout=5)
+            except Exception:
+                pass
+            await asyncio.sleep(settle_time)
+            t += seek_step
+            
+            if len(segment_bodies) - last_report >= 50:
+                last_report = len(segment_bodies)
+                print(f"  Captured so far: {len(segment_bodies)}/{len(segments)}")
+        
+        # Final grace period for in-flight captures to land
+        await asyncio.sleep(2)
+    finally:
+        stop_capturing.set()
+        await pump_task
+    
+    print(f"✓ Captured {len(segment_bodies)}/{len(segments)} segments")
+    
+    if len(segment_bodies) == 0:
+        raise RuntimeError("No segments captured")
+    
+    # Write to disk in order
+    print("💾 Writing segments to disk...")
+    segment_files = []
+    for i, url in enumerate(segments):
+        if url in segment_bodies:
+            seg_path = temp_dir / f"seg_{i:05d}.ts"
+            async with aiofiles.open(seg_path, "wb") as f:
+                await f.write(segment_bodies[url])
+            segment_files.append(seg_path)
+    
+    missing = len(segments) - len(segment_files)
+    if missing:
+        print(f"⚠️  {missing} segments missing (will produce a shorter/gapped video)")
+    
+    # Concat with ffmpeg
+    concat_file = temp_dir / "concat.txt"
+    with open(concat_file, "w") as f:
+        for seg_file in segment_files:
+            f.write(f"file '{seg_file}'\n")
+    
+    print(f"🎬 Concatenating {len(segment_files)} segments with ffmpeg...")
+    result = subprocess.run(
+        ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_file), "-c", "copy", str(output)],
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"ffmpeg failed: {result.stderr.decode()}")
+    
+    import shutil
+    shutil.rmtree(temp_dir, ignore_errors=True)
+    print(f"✅ Saved to {output}")
 
 
 async def download_segments_via_cdp(client: CDPClient, segments: list, output: Path) -> None:
@@ -748,8 +890,11 @@ async def cdp_fetch(
         if not segments:
             raise RuntimeError("No segments found in M3U8")
         
-        # Download segments via CDP fetch()
-        await download_segments_via_cdp(client, segments, output)
+        # Capture segments in real time via CDP Network domain (see
+        # capture_segments_live docstring for why fetch()-based approaches
+        # don't work on this CDN).
+        seg_duration = estimate_segment_duration(m3u8_body)
+        await capture_segments_live(client, segments, output, segment_duration=seg_duration)
     
     finally:
         await client.disconnect()
