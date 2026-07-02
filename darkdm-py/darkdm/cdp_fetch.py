@@ -48,12 +48,28 @@ class CDPClient:
         self.ws: Optional[WebSocketClientProtocol] = None
         self.msg_id = 0
         self.pending_responses: dict[int, asyncio.Future] = {}
-        self.events = []
+        # Events are pushed here by the SINGLE reader loop and consumed by
+        # drain_events()/get_events(). Using a Queue (not a bare list + a
+        # second ws.recv()) is critical: the websocket must have exactly ONE
+        # consumer. The previous design had _reader_loop() AND drain_events()
+        # both calling ws.recv() concurrently, so they stole each other's
+        # frames — command responses and events were silently lost at random.
+        self.event_queue: asyncio.Queue = asyncio.Queue()
+        # Optional live handlers invoked (as tasks) for every event whose
+        # method matches. Lets capture code react to Fetch.requestPaused the
+        # instant it arrives, without polling.
+        self.event_handlers: dict[str, list] = {}
         self.reader_task: Optional[asyncio.Task] = None
+    
+    def on_event(self, method: str, handler):
+        """Register an async handler called for each event with this method."""
+        self.event_handlers.setdefault(method, []).append(handler)
     
     async def connect(self):
         """Connect to CDP WebSocket and start reader task."""
-        self.ws = await websockets.connect(self.ws_url)
+        # max_size=None: some response bodies (segments) are multi-MB and the
+        # default websockets frame limit (1 MiB) would drop them.
+        self.ws = await websockets.connect(self.ws_url, max_size=None)
         self.reader_task = asyncio.create_task(self._reader_loop())
     
     async def disconnect(self):
@@ -64,7 +80,8 @@ class CDPClient:
             await self.ws.close()
     
     async def _reader_loop(self):
-        """Background task that reads from WebSocket and routes responses."""
+        """SINGLE consumer of the WebSocket. Routes command responses to their
+        futures and events to the queue + any registered handlers."""
         try:
             while True:
                 msg_text = await self.ws.recv()
@@ -75,13 +92,25 @@ class CDPClient:
                     msg_id = msg["id"]
                     if msg_id in self.pending_responses:
                         future = self.pending_responses.pop(msg_id)
-                        if "error" in msg:
-                            future.set_exception(RuntimeError(f"CDP error: {msg['error']}"))
-                        else:
-                            future.set_result(msg.get("result", {}))
+                        if not future.done():
+                            if "error" in msg:
+                                future.set_exception(RuntimeError(f"CDP error: {msg['error']}"))
+                            else:
+                                future.set_result(msg.get("result", {}))
                 elif "method" in msg:
-                    # Event
-                    self.events.append(msg)
+                    # Event routing. If a live handler is registered for this
+                    # method, dispatch to it and do NOT also buffer it in the
+                    # queue (otherwise high-volume events like
+                    # Fetch.requestPaused would grow the queue unbounded, since
+                    # nothing drains handled events). Unhandled events go to the
+                    # queue for pollers like the M3U8-capture loop.
+                    method = msg["method"]
+                    handlers = self.event_handlers.get(method)
+                    if handlers:
+                        for h in handlers:
+                            asyncio.create_task(h(msg))
+                    else:
+                        self.event_queue.put_nowait(msg)
         except asyncio.CancelledError:
             pass
         except Exception as e:
@@ -114,24 +143,18 @@ class CDPClient:
             self.pending_responses.pop(msg_id, None)
             raise TimeoutError(f"CDP command {method} timed out")
     
-    async def drain_events(self) -> list:
-        """Drain all pending events from the WebSocket."""
-        events = self.events
-        self.events = []
-        
-        # Try to read more events without blocking
+    def drain_events(self) -> list:
+        """Return all events buffered since the last drain (non-blocking).
+
+        NOTE: no longer async and no longer touches the websocket — it only
+        pops from the queue the single reader loop fills. This removes the
+        dual-consumer race that used to lose messages."""
+        events = []
         while True:
             try:
-                msg_text = await asyncio.wait_for(self.ws.recv(), timeout=0.01)
-                msg = json.loads(msg_text)
-                if "method" in msg:
-                    events.append(msg)
-            except asyncio.TimeoutError:
+                events.append(self.event_queue.get_nowait())
+            except asyncio.QueueEmpty:
                 break
-            except Exception:
-                # WebSocket closed or error
-                break
-        
         return events
 
 
@@ -289,7 +312,7 @@ async def capture_segments_via_fetch(
             print(f"  [{len(bodies)}/{total}] captured so far")
             last_progress = now
         
-        events = await client.drain_events()
+        events = client.drain_events()
         for ev in events:
             if ev.get("method") == "Fetch.requestPaused":
                 params = ev["params"]
@@ -411,75 +434,149 @@ async def capture_segments_via_fetch(
 async def capture_segments_live(client: CDPClient, segments: list, output: Path,
                                   segment_duration: float = 10.0) -> None:
     """
-    Capture .ts/.m4s segments in REAL TIME via Network.getResponseBody, fired
-    immediately when each Network.responseReceived event arrives.
+    Capture .ts/.m4s segments via the CDP **Fetch** domain (request interception
+    paused at the Response stage), NOT via Network.getResponseBody.
 
-    Why this exists (see INVESTIGATION.md / memory learnings):
-    - Page-context fetch() in 'cors' mode gets a real CORS block on these
-      CDNs (TypeError: Failed to fetch) — no Access-Control-Allow-Origin.
-    - fetch() in 'no-cors' mode "succeeds" but returns an opaque response
-      whose body is always unreadable (0 bytes) — silent data loss.
-    - The ONLY way to read segment bytes is via CDP's Network domain, which
-      reads from the browser's internal network stack and is not subject to
-      page-level CORS. But Chrome only keeps response bodies in memory for
-      ~10s after each response completes, so getResponseBody must be called
-      immediately in reaction to the event, not polled/batched later.
-    - The video player only requests segments as it buffers ahead of the
-      current playhead (a handful at a time), so to capture ALL segments we
-      actively seek the <video> forward through the whole timeline, letting
-      hls.js request+deliver segments near each new position.
+    Why the Fetch domain (see memory decision 2026-07-02):
+    - Page-context fetch() can't read segment bytes on these CDNs at all:
+      'cors' mode → real CORS block (no Access-Control-Allow-Origin);
+      'no-cors' mode → opaque response, body always 0 bytes.
+    - Network.getResponseBody works but Chrome EVICTS the body ~10s after the
+      response completes, forcing a fragile race (must call getResponseBody
+      within ~10s of every responseReceived) plus a slow seek-sweep, and it
+      still dropped segments.
+    - Fetch.enable(requestStage=Response) PAUSES each matching request after
+      the response arrives but before its body is consumed, and it STAYS
+      paused until we call continueRequest. So Fetch.getResponseBody has NO
+      eviction window — the body is guaranteed readable while paused. This
+      also operates below the page's CORS layer, so CORS is irrelevant.
+    - We still nudge the <video> playhead forward to make hls.js REQUEST the
+      later segments (a player won't fetch the whole movie without playing),
+      but capture no longer races against eviction — every requested segment
+      is reliably captured because it's frozen until we read it.
     """
     import aiofiles
-    
+
     temp_dir = Path(tempfile.mkdtemp(prefix="darkdm_"))
-    segment_bodies: dict[str, bytes] = {}
+    # Map each segment URL to its playlist index so we can name files in
+    # playback order and support resume. Writing to disk IMMEDIATELY on capture
+    # (instead of buffering all bodies in RAM until the end) means an
+    # interruption keeps everything captured so far, and RAM stays flat even
+    # for multi-GB movies.
+    url_to_idx = {u: i for i, u in enumerate(segments)}
     segment_url_set = set(segments)
+    captured_urls: set = set()
     stop_capturing = asyncio.Event()
-    
-    async def capture_one(request_id: str, url: str):
-        """Fire-and-forget: grab a response body before Chrome evicts it."""
+
+    # Resume: count any segment files already on disk from a prior run of THIS
+    # temp dir (fresh mkdtemp each run, so normally empty — kept for future
+    # resume support where temp_dir is stable).
+    def seg_path_for(url: str) -> Path:
+        return temp_dir / f"seg_{url_to_idx[url]:05d}.ts"
+
+    async def handle_paused(msg: dict):
+        """Called for every Fetch.requestPaused event. If it's a segment paused
+        at the Response stage, read its (frozen) body, write it to disk, then
+        let the request continue."""
+        params = msg.get("params", {})
+        request_id = params.get("requestId")
+        url = params.get("request", {}).get("url", "")
+        # A request is at the Response stage iff responseStatusCode is present.
+        at_response = "responseStatusCode" in params
+
         try:
-            resp = await client.send_command("Network.getResponseBody", {"requestId": request_id}, timeout=8)
-            body_b64 = resp.get("body", "")
-            if body_b64:
-                is_b64 = resp.get("base64Encoded", True)
-                body = base64.b64decode(body_b64) if is_b64 else body_b64.encode("utf-8")
-                if len(body) > 0:
-                    segment_bodies[url] = body
+            if not at_response:
+                # Request stage (patterns below only ask for Response stage, but
+                # be defensive): just let it proceed to the network.
+                await client.send_command("Fetch.continueRequest", {"requestId": request_id}, timeout=10)
+                return
+
+            is_segment = url in segment_url_set
+            already_have = url in captured_urls
+
+            if is_segment and not already_have:
+                status = params.get("responseStatusCode", 0)
+                if status == 200 or status == 206:
+                    resp = await client.send_command(
+                        "Fetch.getResponseBody", {"requestId": request_id}, timeout=20
+                    )
+                    body_b64 = resp.get("body", "")
+                    if body_b64:
+                        is_b64 = resp.get("base64Encoded", True)
+                        body = base64.b64decode(body_b64) if is_b64 else body_b64.encode("utf-8")
+                        if len(body) > 0:
+                            # Write to disk immediately (RAM stays flat, crash-safe)
+                            async with aiofiles.open(seg_path_for(url), "wb") as f:
+                                await f.write(body)
+                            captured_urls.add(url)
+            # Always let the response continue so the player keeps buffering.
+            await client.send_command("Fetch.continueRequest", {"requestId": request_id}, timeout=10)
         except Exception:
-            pass  # body already evicted or request failed — acceptable loss, we retry via re-seeking
-    
-    async def event_pump():
-        """Continuously drain CDP events and react to segment responses instantly."""
-        while not stop_capturing.is_set():
-            events = await client.drain_events()
-            for ev in events:
-                if ev.get("method") == "Network.responseReceived":
-                    params = ev["params"]
-                    url = params.get("response", {}).get("url", "")
-                    if url in segment_url_set and url not in segment_bodies:
-                        request_id = params.get("requestId")
-                        asyncio.create_task(capture_one(request_id, url))
-            await asyncio.sleep(0.05)
-    
-    pump_task = asyncio.create_task(event_pump())
-    
+            # If anything fails, still try to unblock the request so playback
+            # (and thus further segment requests) isn't frozen forever.
+            try:
+                await client.send_command("Fetch.continueRequest", {"requestId": request_id}, timeout=5)
+            except Exception:
+                pass
+
+    # Register the live handler BEFORE enabling Fetch so we never miss a pause.
+    client.on_event("Fetch.requestPaused", handle_paused)
+
+    # Enable Fetch interception, but ONLY for segment-like URLs, at the
+    # Response stage. Filtering by pattern means normal page/API requests are
+    # NOT paused (which would stall the player); only .ts/.m4s segments are.
+    await client.send_command("Fetch.enable", {
+        "patterns": [
+            {"urlPattern": "*.ts*", "requestStage": "Response"},
+            {"urlPattern": "*.m4s*", "requestStage": "Response"},
+            {"urlPattern": "*seg*", "requestStage": "Response"},
+        ]
+    })
+
     try:
         total_duration = len(segments) * segment_duration
-        print(f"⏩ Sweeping playback across ~{total_duration/60:.0f}min timeline to force segment buffering...")
-        
-        # Seek forward in increments smaller than hls.js's typical buffer
-        # window, waiting briefly at each stop for segments near that point
-        # to be requested+delivered+captured.
-        seek_step = 20.0  # seconds of video timeline per seek
-        settle_time = 1.2  # real seconds to wait after each seek
+        print(f"⏩ Driving playback across ~{total_duration/60:.0f}min timeline to make hls.js request every segment...")
+        print(f"   (Fetch-domain capture: each segment is frozen until read — no eviction race)")
+
+        # First, try to raise hls.js's buffer ceiling so it fetches far ahead
+        # on its own — dramatically reduces how much manual seeking we need.
+        boost_js = """
+        (function() {
+            try {
+                // hls.js commonly stores its instance on the <video> or window.
+                let hls = window.hls || window.Hls_instance || null;
+                if (!hls) {
+                    const v = document.querySelector('video');
+                    if (v && v.hls) hls = v.hls;
+                }
+                if (hls && hls.config) {
+                    hls.config.maxBufferLength = 60;
+                    hls.config.maxMaxBufferLength = 7200;      // up to 2h buffered
+                    hls.config.maxBufferSize = 600*1000*1000;  // 600 MB
+                    return 'boosted';
+                }
+            } catch (e) { return 'err:' + e; }
+            return 'no-hls';
+        })()
+        """
+        try:
+            r = await client.send_command("Runtime.evaluate", {"expression": boost_js, "returnByValue": True}, timeout=5)
+            print(f"   hls.js buffer boost: {r.get('result', {}).get('value')}")
+        except Exception:
+            pass
+
+        # Seek forward through the timeline. With Response-stage pausing, each
+        # segment near the playhead is captured reliably. Step must be smaller
+        # than the buffer window so we don't skip past un-requested ranges.
+        seek_step = 25.0   # seconds of video timeline per seek
+        settle_time = 1.0  # real seconds to wait after each seek
         t = 0.0
         last_report = 0
-        while t < total_duration:
+        while t < total_duration + seek_step:
             js = f"""
             (function() {{
                 const v = document.querySelector('video');
-                if (v) {{ v.currentTime = {t}; if (v.paused) v.play().catch(()=>{{}}); return true; }}
+                if (v) {{ try {{ v.muted = true; v.currentTime = {t}; if (v.paused) v.play().catch(()=>{{}}); }} catch(e){{}} return true; }}
                 return false;
             }})()
             """
@@ -489,37 +586,63 @@ async def capture_segments_live(client: CDPClient, segments: list, output: Path,
                 pass
             await asyncio.sleep(settle_time)
             t += seek_step
-            
-            if len(segment_bodies) - last_report >= 50:
-                last_report = len(segment_bodies)
-                print(f"  Captured so far: {len(segment_bodies)}/{len(segments)}")
-        
-        # Final grace period for in-flight captures to land
+
+            got = len(captured_urls)
+            if got - last_report >= 10:
+                pct = 100 * got / len(segments)
+                print(f"  📥 Captured {got}/{len(segments)} segments ({pct:.0f}%) — playhead ~{t/60:.0f}min")
+                last_report = got
+            # Early exit if we already have everything.
+            if got >= len(segments):
+                print(f"  ✓ All {got} segments captured — stopping sweep early")
+                break
+
+        # Grace period for the final in-flight captures to land.
         await asyncio.sleep(2)
+
+        # Gap-fill pass: for any still-missing segments, seek precisely to each
+        # gap's timestamp to force hls.js to request exactly that segment.
+        # Two rounds, since a single precise seek sometimes lands mid-buffer.
+        for gap_round in range(2):
+            missing_idx = [i for i, u in enumerate(segments) if u not in captured_urls]
+            if not missing_idx:
+                break
+            print(f"🔁 Gap-fill pass {gap_round+1}: {len(missing_idx)} missing segment(s)...")
+            for i in missing_idx:
+                if segments[i] in captured_urls:
+                    continue
+                ts = i * segment_duration
+                js = f"""(function(){{const v=document.querySelector('video');if(v){{try{{v.currentTime={ts};if(v.paused)v.play().catch(()=>{{}});}}catch(e){{}}return true;}}return false;}})()"""
+                try:
+                    await client.send_command("Runtime.evaluate", {"expression": js}, timeout=5)
+                except Exception:
+                    pass
+                await asyncio.sleep(0.7)
+            await asyncio.sleep(2)
     finally:
         stop_capturing.set()
-        await pump_task
+        try:
+            await client.send_command("Fetch.disable", timeout=5)
+        except Exception:
+            pass
     
-    print(f"✓ Captured {len(segment_bodies)}/{len(segments)} segments")
+    print(f"✓ Captured {len(captured_urls)}/{len(segments)} segments")
     
-    if len(segment_bodies) == 0:
+    if len(captured_urls) == 0:
         raise RuntimeError("No segments captured")
     
-    # Write to disk in order
-    print("💾 Writing segments to disk...")
+    # Segments were already written to disk incrementally during capture.
+    # Build the concat list in playlist order, including only what we have.
     segment_files = []
     for i, url in enumerate(segments):
-        if url in segment_bodies:
-            seg_path = temp_dir / f"seg_{i:05d}.ts"
-            async with aiofiles.open(seg_path, "wb") as f:
-                await f.write(segment_bodies[url])
-            segment_files.append(seg_path)
+        if url in captured_urls:
+            segment_files.append(temp_dir / f"seg_{i:05d}.ts")
     
     missing = len(segments) - len(segment_files)
     if missing:
         print(f"⚠️  {missing} segments missing (will produce a shorter/gapped video)")
     
-    # Concat with ffmpeg
+    # Concat with ffmpeg (playlist order — see the segment merge-order bug fix)
     concat_file = temp_dir / "concat.txt"
     with open(concat_file, "w") as f:
         for seg_file in segment_files:
@@ -718,52 +841,62 @@ async def cdp_fetch(
     
     client = CDPClient(ws_url)
     await client.connect()
-    
+
+    async def get_title() -> str:
+        try:
+            r = await client.send_command("Runtime.evaluate", {"expression": "document.title"})
+            return r.get("result", {}).get("value", "") or ""
+        except Exception:
+            return ""
+
+    def is_cf(title: str) -> bool:
+        return "Just a moment" in title or "Cloudflare" in title
+
+    async def solve_and_inject_cf() -> bool:
+        """Solve CF headlessly via FlareSolverr and inject its cookies + UA into
+        this real Vivaldi/Chromium tab. Returns True if injection ran.
+
+        CRITICAL: Cloudflare validates cf_clearance against the EXACT
+        User-Agent that requested it. Vivaldi's real UA (e.g. Chrome/146)
+        differs from FlareSolverr's bundled headless Chrome (e.g. Chrome/148),
+        and that mismatch alone makes CF ignore the injected cookie. So we also
+        force this tab's outgoing UA to match FlareSolverr's before reloading.
+        """
+        if not use_flaresolverr:
+            return False
+        print("🔥 Solving Cloudflare via FlareSolverr and injecting cookies...")
+        try:
+            solution = await solve_cloudflare(page_url, flaresolverr_url)
+            cf_cookies = solution.get("cookies", [])
+            fs_user_agent = solution.get("user_agent", "")
+            if fs_user_agent:
+                await client.send_command("Network.setUserAgentOverride", {"userAgent": fs_user_agent})
+                print(f"✓ Overrode User-Agent to match FlareSolverr: {fs_user_agent[:60]}...")
+            for cookie in cf_cookies:
+                try:
+                    await client.send_command("Network.setCookie", {
+                        "name": cookie["name"],
+                        "value": cookie["value"],
+                        "domain": cookie.get("domain", page_host),
+                        "path": cookie.get("path", "/"),
+                    })
+                except Exception as e:
+                    print(f"  ⚠️  Could not set cookie {cookie.get('name')}: {e}")
+            print(f"✓ Injected {len(cf_cookies)} FlareSolverr cookies + UA into Vivaldi/Chromium")
+            return True
+        except Exception as e:
+            print(f"⚠️  FlareSolverr solve failed ({e})")
+            return False
+
     try:
         # Enable Network domain to capture M3U8
         await client.send_command("Network.enable")
-        
-        # If the tab is stuck on a CF challenge, use FlareSolverr to solve it
-        # HEADLESSLY and inject the resulting cf_clearance (+ other) cookies
-        # into THIS Vivaldi/Chromium session via CDP. This lets the real
-        # browser tab pass Cloudflare instantly on the next navigate/reload
-        # instead of relying on the JS challenge running (slow / can re-loop)
-        # or on a human clicking anything.
+
+        # If the tab STARTS on a CF challenge, solve it before we even reload.
         tab_title = best_tab.get("title", "")
-        if use_flaresolverr and ("Just a moment" in tab_title or "Cloudflare" in tab_title):
-            print("🔥 Tab is CF-challenged — solving via FlareSolverr and injecting cookies...")
-            try:
-                solution = await solve_cloudflare(page_url, flaresolverr_url)
-                cf_cookies = solution.get("cookies", [])
-                fs_user_agent = solution.get("user_agent", "")
-                
-                # CRITICAL: Cloudflare validates cf_clearance against the exact
-                # User-Agent that requested it. Vivaldi/Chromium's real UA
-                # (e.g. Chrome/146) almost always differs from FlareSolverr's
-                # bundled headless Chrome (e.g. Chrome/148) by a version or
-                # two — that mismatch alone makes CF ignore the injected
-                # cookie and keep showing "Just a moment...". Force this
-                # tab's outgoing UA to match before navigating.
-                if fs_user_agent:
-                    await client.send_command("Network.setUserAgentOverride", {
-                        "userAgent": fs_user_agent,
-                    })
-                    print(f"✓ Overrode User-Agent to match FlareSolverr: {fs_user_agent[:60]}...")
-                
-                for cookie in cf_cookies:
-                    try:
-                        await client.send_command("Network.setCookie", {
-                            "name": cookie["name"],
-                            "value": cookie["value"],
-                            "domain": cookie.get("domain", page_host),
-                            "path": cookie.get("path", "/"),
-                        })
-                    except Exception as e:
-                        print(f"  ⚠️  Could not set cookie {cookie.get('name')}: {e}")
-                print(f"✓ Injected {len(cf_cookies)} FlareSolverr cookies into Vivaldi/Chromium")
-            except Exception as e:
-                print(f"⚠️  FlareSolverr solve failed ({e}), falling back to CF-wait")
-        
+        if is_cf(tab_title):
+            await solve_and_inject_cf()
+
         # Navigate if not on the exact page
         current_url = best_tab.get("url", "")
         if page_url not in current_url:
@@ -780,24 +913,30 @@ async def cdp_fetch(
             print(f"🔄 Reloading page to capture M3U8...")
             await client.send_command("Page.reload", {"ignoreCache": False})
             await asyncio.sleep(5)  # Wait for page to load
-        
-        # Safety net: if navigate/reload re-triggered a CF challenge,
-        # wait for it to clear instead of failing later with a confusing
-        # "no M3U8 captured" error.
+
+        # Safety net: if navigate/reload (re-)triggered a CF challenge, solve it
+        # with FlareSolverr the moment we detect it — the reload above commonly
+        # re-arms CF even on a tab that had already passed. We solve once, then
+        # reload again so the freshly-injected cf_clearance is actually used,
+        # and only fall back to passively waiting if solving didn't help.
+        solved_this_pass = False
         start = asyncio.get_event_loop().time()
-        while asyncio.get_event_loop().time() - start < 45:
-            try:
-                result = await client.send_command("Runtime.evaluate", {
-                    "expression": "document.title"
-                })
-                title = result.get("result", {}).get("value", "")
-            except Exception:
-                title = ""
-            if "Just a moment" in title or "Cloudflare" in title:
-                print(f"  ⏳ Cloudflare challenge active, waiting... ({int(asyncio.get_event_loop().time() - start)}s)")
-                await asyncio.sleep(2)
-            else:
+        while asyncio.get_event_loop().time() - start < 60:
+            title = await get_title()
+            if not is_cf(title):
                 break
+            elapsed = int(asyncio.get_event_loop().time() - start)
+            if use_flaresolverr and not solved_this_pass:
+                print(f"  🛡️  CF challenge re-triggered after reload — solving via FlareSolverr...")
+                if await solve_and_inject_cf():
+                    solved_this_pass = True
+                    # Reload so the injected cf_clearance cookie is sent on the
+                    # next request (a cached reload keeps the new cookies + UA).
+                    await client.send_command("Page.reload", {"ignoreCache": False})
+                    await asyncio.sleep(5)
+                    continue
+            print(f"  ⏳ Cloudflare challenge active, waiting... ({elapsed}s)")
+            await asyncio.sleep(2)
         
         # Wait a bit for player to initialize
         await asyncio.sleep(2)
@@ -838,7 +977,7 @@ async def cdp_fetch(
         
         start = asyncio.get_event_loop().time()
         while asyncio.get_event_loop().time() - start < 30:
-            events = await client.drain_events()
+            events = client.drain_events()
             for ev in events:
                 if ev.get("method") == "Network.responseReceived":
                     params = ev["params"]
