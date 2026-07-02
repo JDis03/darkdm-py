@@ -1,0 +1,15 @@
+[
+  {
+    "id": "proc_2026-06-29T0207_c68904",
+    "workspaceId": "mqyj99i9",
+    "title": "cargo build test_cookies",
+    "command": "cd /home/dark/Project/idm/darkdm/src-tauri && cargo build --bin test_cookies 2>&1",
+    "cwd": "/home/dark/Project/idm",
+    "status": "error",
+    "pid": 1172532,
+    "startedAt": "2026-06-29T02:07:13.807Z",
+    "outputSizeBytes": 839,
+    "terminalReason": "failed",
+    "stoppedAt": "2026-06-29T02:15:05.263Z"
+  }
+]

@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+build/
+dist/
+venv/
+.venv/
+*.log
+.DS_Store
+node_modules/
+target/
+*.swp
+*.swo
+*~

@@ -1,0 +1,647 @@
+#!/usr/bin/env python3
+"""
+DarkDM — Fast HLS downloader CLI
+"""
+
+import argparse
+import asyncio
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from datetime import datetime
+
+import aiofiles
+import aiohttp
+from tqdm import tqdm
+
+from . import cdp_fetch
+
+UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+
+
+# ─── Helpers ────────────────────────────────────────────────
+
+def safe_filename(name: str) -> str:
+    """Remove illegal filename characters + collapse whitespace."""
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', name)
+    name = re.sub(r'_+', '_', name)
+    return name.strip('_.')
+
+
+def extract_title(text: str) -> str:
+    """
+    Extract a clean title from raw page title.
+    Handles: 'Pelicula X Online | SiteName' → 'X'
+             'Watch Y online free | Site'   → 'Y'
+             'X | Site'                     → 'X'
+    """
+    text = re.sub(r'^(Pelicula|Watch|Ver)\s+', '', text, flags=re.IGNORECASE)
+    text = re.sub(r'\s*(?:Online|\(?\d{4}\)?)\s*', ' ', text, flags=re.IGNORECASE)
+    text = text.split('|')[0].strip()
+    text = re.sub(r'\s+', ' ', text)
+    return safe_filename(text)
+
+
+# ─── Core Logic ─────────────────────────────────────────────
+
+class DarkDM:
+    def __init__(self, workers: int = 16, output_dir: str = "~/Descargas/DarkDM",
+                 warmup: bool = False, cf: bool = False):
+        self.workers = workers
+        self.output_dir = Path(output_dir).expanduser()
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.warmup = warmup
+        self.cf = cf
+        self.warmup_dir = Path.home() / ".config/darkdm/warmup"
+
+    # ── capture ─────────────────────────────────────────
+
+    async def capture_stream(self, url: str, timeout: int = 120,
+                              warmup_url: str | None = None) -> dict:
+        """Run capture.js subprocess — streams stderr for progress, reads stdout for JSON."""
+        print("[1/5] Running capture.js ...", end="", flush=True)
+
+        env = os.environ.copy()
+        env["NODE_PATH"] = "/usr/local/lib/darkdm/node_modules"
+
+        cmd = ["node", "/usr/local/lib/darkdm/capture.js", url]
+        if warmup_url:
+            cmd.extend(["--warmup", warmup_url])
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+
+        # Read stderr line by line to show progress (don't touch stdout yet)
+        stderr_lines: list[str] = []
+        stderr_stream = proc.stderr
+        assert stderr_stream is not None
+
+        async def read_stderr():
+            while True:
+                line = await stderr_stream.readline()
+                if not line:
+                    break
+                text = line.decode(errors="replace").strip()
+                if text:
+                    stderr_lines.append(text)
+                    if "[capture]" in text:
+                        print(f"\r  {text}", end="", flush=True)
+
+        stderr_task = asyncio.create_task(read_stderr())
+
+        try:
+            # Read stdout (JSON) — communicate() would conflict with stderr_task
+            assert proc.stdout is not None
+            stdout_bytes = await asyncio.wait_for(proc.stdout.read(), timeout=timeout)
+            await asyncio.wait_for(proc.wait(), timeout=5)
+        except asyncio.TimeoutError:
+            stderr_task.cancel()
+            proc.kill()
+            await proc.wait()
+            raise RuntimeError(
+                f"capture.js timed out after {timeout}s — site may be slow or blocked")
+        finally:
+            await stderr_task
+
+        stdout = stdout_bytes.decode(errors="replace")
+
+        for line in stdout.splitlines():
+            if line.strip().startswith("{"):
+                try:
+                    data = json.loads(line)
+                except json.JSONDecodeError:
+                    print(f"\n  ⚠️  Malformed JSON from capture.js", file=sys.stderr)
+                    continue
+                if data.get("ok") and data.get("streams"):
+                    s = data["streams"][0]
+                    title = data.get("title", "Unknown")
+                    year = data.get("year", "")
+                    print(f"\r  ✓ Found: {extract_title(title)} ({year or '?'})")
+                    return {
+                        "title": title,
+                        "year": year,
+                        "url": s["url"],
+                        "referer": s.get("referer", ""),
+                    }
+
+        print("\r  ✗ No streams found")
+        if stderr_lines:
+            print(f"\n  capture.js log:\n   " + "\n   ".join(stderr_lines[-5:]), file=sys.stderr)
+        print(f"  capture.js output:\n{stdout[:500]}", file=sys.stderr)
+
+        # Detect Cloudflare interstitial
+        if "Just a moment" in stdout or "cf-browser-verification" in stdout.lower():
+            raise RuntimeError(
+                "Cloudflare blocked headless browser\n"
+                "  Use real browser + warmup instead:\n"
+                "    1. Open Vivaldi → go to the movie → solve CF\n"
+                "    2. Run: darkdm warmup --connect '<url>'\n"
+                "    3. Then: darkdm-py --warmup '<url>'")
+
+        raise RuntimeError("capture.js returned no streams — movie may be unavailable on this site")
+    
+    # ── warmup (CF bypass) ──────────────────────────────
+    
+    def load_from_warmup(self, url: str) -> dict | None:
+        """Search warmup directory for a matching entry."""
+        if not self.warmup_dir.exists():
+            return None
+        
+        for f in sorted(self.warmup_dir.glob("*.json"), reverse=True):
+            try:
+                data = json.loads(f.read_text())
+            except json.JSONDecodeError:
+                continue
+            if data.get("source_url") != url:
+                continue
+            manifests = data.get("manifests", [])
+            if not manifests:
+                continue
+            
+            # Pick first HLS manifest (prefer master)
+            chosen = None
+            for m in manifests:
+                if m.get("kind") == "hls" and "master" in m.get("url", ""):
+                    chosen = m
+                    break
+            if not chosen:
+                for m in manifests:
+                    if m.get("kind") == "hls":
+                        chosen = m
+                        break
+            if chosen:
+                headers = chosen.get("headers", {})
+                return {
+                    "title": "From warmup",
+                    "year": "",
+                    "url": chosen["url"],
+                    "referer": headers.get("Referer", ""),
+                    "headers": headers,  # ALL headers (UA, sec-ch-ua, etc.) for CDN auth
+                }
+        return None
+    
+    def resolve_cf(self, url: str) -> bool:
+        """Try CF bypass via Chrome CDP (darkdm warmup --connect).
+        Returns True if warmup succeeded and manifests were found."""
+        print("\n🛡️  CF detected — connecting to Chrome...")
+        print("   (Chrome must be open with --remote-debugging-port=9222)")
+        
+        try:
+            result = subprocess.run(
+                ["darkdm", "warmup", "--connect", url],
+                capture_output=True, text=True, timeout=120
+            )
+            # Check if warmup found manifests
+            if "Manifests found:" in result.stdout:
+                count = result.stdout.split("Manifests found:")[-1].strip().split()[0]
+                print(f"  ✓ Warmup OK — {count} manifest(s)")
+                return True
+            elif "Saved warmup" in result.stdout:
+                print("  ⚠️  Warmup saved but no manifests found (click play in Chrome first)")
+                return False
+            else:
+                # Show last line of output for debugging
+                last_line = [l for l in result.stdout.splitlines() if l.strip()][-1] if result.stdout.strip() else "no output"
+                print(f"  ⚠️  warmup failed: {last_line}")
+                return False
+        except subprocess.TimeoutExpired:
+            print("  ⚠️  warmup timed out")
+            return False
+        except FileNotFoundError:
+            print("  ⚠️  darkdm CLI not found")
+            return False
+
+    # ── manifests ────────────────────────────────────────
+
+    async def download_manifest(self, url: str, referer: str, extra_headers: dict | None = None) -> str:
+        headers = {"User-Agent": UA, "Referer": referer}
+        if extra_headers:
+            headers.update(extra_headers)
+        async with aiohttp.ClientSession(raise_for_status=True) as session:
+            async with session.get(url, headers=headers) as resp:
+                return await resp.text()
+
+    def parse_master(self, content: str) -> list[dict]:
+        variants = []
+        lines = content.splitlines()
+        for i, line in enumerate(lines):
+            if line.startswith("#EXT-X-STREAM-INF:"):
+                m = re.search(r"BANDWIDTH=(\d+)", line)
+                if not m:
+                    continue
+                bw = int(m.group(1))
+                res = (m.group(1) if (m := re.search(r"RESOLUTION=(\d+x\d+)", line)) else "?")
+                for j in range(i + 1, len(lines)):
+                    if lines[j].strip() and not lines[j].startswith("#"):
+                        variants.append({"bandwidth": bw, "resolution": res, "url": lines[j].strip()})
+                        break
+        variants.sort(key=lambda x: x["bandwidth"], reverse=True)
+        return variants
+
+    def parse_variant(self, content: str) -> list[str]:
+        return [l.strip() for l in content.splitlines()
+                if l.strip() and not l.startswith("#") and ".ts" in l]
+
+    # ── segments (resume ✨) ─────────────────────────────
+
+    async def download_segments(self, segments: list[str], base_url: str,
+                                referer: str, work_dir: Path,
+                                extra_headers: dict | None = None) -> tuple[int, int]:
+        """
+        Download all segments.  Skips files already complete (≥ 100 KB).
+        Returns (downloaded, skipped).
+        """
+        seg_dir = work_dir / "segments"
+        seg_dir.mkdir(exist_ok=True)
+
+        print(f"[4/5] Downloading {len(segments)} segments ({self.workers} workers) ...")
+
+        self._segment_headers = extra_headers or {}
+
+        # Build task list, skipping cached/complete segments
+        urls = []
+        outputs = []
+        skipped = 0
+        for seg in segments:
+            seg_url = seg if seg.startswith("http") else f"{base_url}/{seg}"
+            name = Path(seg.split("?")[0]).name
+            out = seg_dir / name
+            # Only skip if file exists AND is a complete segment (≥ 100 KB)
+            if out.exists() and out.stat().st_size >= 102400:
+                skipped += 1
+                continue
+            # Remove partial download so retry starts fresh
+            if out.exists():
+                out.unlink()
+            urls.append(seg_url)
+            outputs.append(out)
+
+        if skipped:
+            print(f"  ✓ {skipped} segments already cached — skipping")
+
+        if not urls:
+            return 0, skipped
+
+        headers = {"User-Agent": UA, "Referer": referer}
+        timeout = aiohttp.ClientTimeout(total=30)
+        connector = aiohttp.TCPConnector(limit=self.workers, limit_per_host=self.workers)
+
+        # Use captured headers from warmup (for CDN auth) + UA + Referer
+        headers = {"User-Agent": UA, "Referer": referer}
+        if extra_headers:
+            headers.update(extra_headers)
+
+        # Progress bar tracks SUCCESSFUL downloads only (not attempts)
+        progress = tqdm(total=len(urls), desc="Downloading", unit="seg",
+                        dynamic_ncols=True, leave=True, mininterval=0.5)
+        progress_lock = asyncio.Lock()
+
+        failed = 0
+        failed_urls: list[str] = []
+
+        async def fetch_one(idx: int) -> bool:
+            nonlocal failed
+            url = urls[idx]
+            out = outputs[idx]
+            name = Path(url.split("?")[0]).name
+
+            for attempt in range(3):
+                try:
+                    async with session.get(url, headers=headers, timeout=timeout) as resp:
+                        if resp.status == 404:
+                            # Permanent — don't retry
+                            failed_urls.append(f"404 {name}")
+                            return False
+                        resp.raise_for_status()
+                        content = await resp.read()
+                        async with aiofiles.open(out, "wb") as f:
+                            await f.write(content)
+                        async with progress_lock:
+                            progress.update(1)
+                        return True
+                except asyncio.TimeoutError:
+                    if attempt < 2:
+                        await asyncio.sleep(2 ** attempt)
+                except aiohttp.ClientError as e:
+                    if "404" in str(e):
+                        failed_urls.append(f"404 {name}")
+                        return False
+                    if attempt < 2:
+                        await asyncio.sleep(2 ** attempt)
+                except Exception:
+                    if attempt < 2:
+                        await asyncio.sleep(2 ** attempt)
+
+            # All retries exhausted (transient failure)
+            failed += 1
+            failed_urls.append(name)
+            return False
+
+        async with aiohttp.ClientSession(connector=connector) as session:
+            await asyncio.gather(*[fetch_one(i) for i in range(len(urls))])
+
+        progress.close()
+
+        # Show summary
+        ok = len(urls) - failed
+        if failed:
+            perma = sum(1 for f in failed_urls if f.startswith("404"))
+            trans = failed - perma
+            parts = []
+            if perma:
+                parts.append(f"{perma} returned 404 (will never download)")
+            if trans:
+                parts.append(f"{trans} timed out (use --resume to retry)")
+            print(f"\n  ⚠️  {failed}/{len(urls)} failed: {', '.join(parts)}")
+
+        return ok, skipped
+
+    # ── concat ───────────────────────────────────────────
+
+    def concat_segments(self, work_dir: Path, output_file: Path):
+        print("[5/5] Merging with ffmpeg ...")
+        seg_dir = work_dir / "segments"
+        concat_file = work_dir / "concat.txt"
+
+        with open(concat_file, "w") as f:
+            for ts in sorted(seg_dir.glob("*.ts")):
+                f.write(f"file '{ts.absolute()}'\n")
+
+        subprocess.run([
+            "ffmpeg", "-y", "-loglevel", "error", "-stats",
+            "-f", "concat", "-safe", "0", "-i", str(concat_file),
+            "-c", "copy", str(output_file),
+        ], check=True)
+
+    # ── main flow ────────────────────────────────────────
+
+    async def download(self, url: str, keep: bool = False, clean: bool = False):
+        """Main download flow."""
+        import tempfile
+
+        # Work dir: always persistent so --resume works from any run
+        slug = re.sub(r"[^a-z0-9]+", "-", url.lower().strip("https://"))
+        slug = slug[:60].strip("-")
+        work_dir = self.output_dir / f".darkdm-{slug}"
+
+        if clean and work_dir.exists():
+            shutil.rmtree(work_dir)
+
+        seg_dir = work_dir / "segments"
+        seg_dir.mkdir(parents=True, exist_ok=True)
+
+        # These will be set during the flow, checked in finally
+        segments: list = []
+        output_file: Path | None = None
+
+        # Load cached stream info if resuming
+        info_file = work_dir / "stream.json"
+        stream = None
+
+        try:
+            # Skip cache if --cf or --clean (need fresh tokens)
+            if info_file.exists() and not self.cf and not clean:
+                stream = json.loads(info_file.read_text())
+                print("  ✓ Using cached stream info")
+
+            # 1 — capture (skip if resuming with cached info)
+            if stream is None:
+                if self.warmup:
+                    stream = self.load_from_warmup(url)
+                    if stream is None:
+                        raise RuntimeError(
+                            f"No warmup data found for {url}\n"
+                            "  Run:  darkdm warmup --connect '<url>'")
+                    print(f"  ✓ Loaded from warmup: {stream['url'][:60]}...")
+                else:
+                    try:
+                        warmup_url = url if self.cf else None
+                        stream = await self.capture_stream(url, warmup_url=warmup_url)
+                    except RuntimeError as e:
+                        # CF blocked headless → try Chrome warmup
+                        if self.cf and "Cloudflare" in str(e):
+                            if self.resolve_cf(url):
+                                stream = self.load_from_warmup(url)
+                            if stream is None:
+                                raise RuntimeError(
+                                    "CF warmup failed — no manifests found\n"
+                                    "  1. Open Chrome with: google-chrome --remote-debugging-port=9222 &\n"
+                                    "  2. In Chrome: go to the movie page, solve CF, click play\n"
+                                    "  3. Retry: darkdm-py --cf '<url>'")
+                            print(f"  ✓ Loaded from warmup: {stream['url'][:60]}...")
+                        else:
+                            raise
+                info_file.write_text(json.dumps(stream))
+
+            # 2 — manifest
+            print("[2/5] Downloading manifest ...")
+            master = await self.download_manifest(stream["url"], stream["referer"])
+            print(f"  ✓ {len(master)} bytes")
+
+            # 3 — variant selection (or detect variant playlist)
+            print("[3/5] Detecting playlist type ...")
+            base_url = stream["url"].rsplit("/", 1)[0]
+            segments: list = []
+
+            if "#EXT-X-STREAM-INF" in master:
+                # Master playlist — pick best variant
+                variants = self.parse_master(master)
+                if not variants:
+                    raise RuntimeError("No HLS variants found in master")
+                best = variants[0]
+                print(f"  ✓ Master: {best['bandwidth']:,} bps ({best['resolution']})")
+
+                variant_url = best["url"]
+                if not variant_url.startswith("http"):
+                    variant_url = f"{base_url}/{variant_url}"
+
+                variant_text = await self.download_manifest(variant_url, stream["referer"])
+                segments = self.parse_variant(variant_text)
+                base_url = variant_url.rsplit("/", 1)[0]
+                print(f"  ✓ {len(segments)} segments in variant")
+            else:
+                # Already a variant playlist — use directly
+                print("  ✓ Variant playlist (no master)")
+                segments = self.parse_variant(master)
+
+            # 4 — download
+            t0 = datetime.now()
+            extra = stream.get("headers", {})
+            downloaded, skipped = await self.download_segments(segments, base_url, stream["referer"], work_dir, extra)
+            elapsed = (datetime.now() - t0).total_seconds()
+
+            # Stats
+            total_files = downloaded + skipped
+            total_size = sum(f.stat().st_size for f in seg_dir.glob("*.ts"))
+            mbps = (total_size * 8 / 1024 / 1024) / elapsed if elapsed > 0 else 0
+            missing = len(segments) - total_files
+
+            if missing > 0:
+                print(f"  ✓ {total_size / 1024 / 1024:.1f} MB in {elapsed:.0f}s "
+                      f"({total_files}/{len(segments)} done, ~{mbps:.1f} Mbps)")
+                print(f"  ⚠️  {missing} segments missing — run again with --resume")
+                return
+
+            # 5 — concat
+            title = extract_title(stream["title"])
+            year = stream.get("year", "")
+            filename = f"{title} ({year}).mp4" if year else f"{title}.mp4"
+            output_file = self.output_dir / filename
+
+            self.concat_segments(work_dir, output_file)
+            final_mb = output_file.stat().st_size / 1024 / 1024
+            print(f"\n✅ Done: {output_file}")
+            print(f"   Size: {final_mb:.1f} MB  ·  Speed: {mbps:.1f} Mbps")
+
+        except KeyboardInterrupt:
+            print(f"\n⚠️  Interrupted — {work_dir}/segments saved")
+            print(f"   Re-run with:  darkdm-py <url>")
+            raise
+
+        except RuntimeError:
+            print(f"\n📁 Partial download in: {work_dir}")
+            raise
+
+        except Exception:
+            print(f"\n📁 Partial download in: {work_dir}")
+            raise
+
+        finally:
+            if keep:
+                print(f"\n📁 Work dir kept: {work_dir}")
+            elif work_dir.exists():
+                # Clean up only if ALL segments were downloaded and concat succeeded
+                total_in_dir = len(list(seg_dir.glob("*.ts"))) if seg_dir.exists() else 0
+                if total_in_dir >= len(segments) and output_file and output_file.exists():
+                    shutil.rmtree(work_dir, ignore_errors=True)
+                # else: keep it for --resume
+
+
+# ─── CLI ─────────────────────────────────────────────────────
+
+def main():
+    p = argparse.ArgumentParser(
+        description="DarkDM — Fast HLS downloader",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  darkdm-py https://lamovie.org/peliculas/12-monos-1995/
+  darkdm-py <url> -w 32 -o ~/Videos
+  darkdm-py <url> --clean               # force re-download
+  darkdm-py <url> --keep                # keep temp files for debugging
+
+Cloudflare sites (pelisjuanita, etc.):
+  # 1. Open Chrome with debug port (one time)
+  google-chrome --remote-debugging-port=9222 &
+  # 2. Single command
+  darkdm-py --cf '<url>'
+  # (or use cached warmup data)
+  darkdm warmup --connect '<url>' && darkdm-py --warmup '<url>'
+
+CDP-based segment capture (for existing Chrome tab):
+  # 1. Open Chrome with debug port
+  google-chrome --remote-debugging-port=9222 &
+  # 2. Navigate to page in Chrome, let it load
+  # 3. Run darkdm-py cdp-fetch
+  darkdm-py cdp-fetch <m3u8-url> -o output.mp4 --page-url <page-url>
+        """,
+    )
+    
+    # Subcommands
+    subparsers = p.add_subparsers(dest="command", help="Command to run")
+    
+    # Main download command (default)
+    p.add_argument("url", nargs="?", help="URL to download")
+    p.add_argument("-w", "--workers", type=int, default=16,
+                   help="Parallel workers (default: 16)")
+    p.add_argument("-o", "--output", default="~/Descargas/DarkDM",
+                   help="Output directory (default: ~/Descargas/DarkDM)")
+    p.add_argument("--keep", action="store_true",
+                   help="Keep temp files after download (debug)")
+    p.add_argument("--clean", action="store_true",
+                   help="Remove cached segments and re-download everything")
+    p.add_argument("--warmup", action="store_true",
+                   help="Read manifests from darkdm warmup cache (skip capture.js)")
+    p.add_argument("--cf", action="store_true",
+                   help="Auto-handle Cloudflare via Chrome CDP warmup")
+    
+    # CDP-fetch subcommand
+    cdp_parser = subparsers.add_parser("cdp-fetch", help="Capture segments via Chrome CDP")
+    cdp_parser.add_argument("page_url", help="Page URL to navigate to")
+    cdp_parser.add_argument("-o", "--output", required=True, help="Output MP4 file")
+    cdp_parser.add_argument("--cdp-port", type=int, default=9222, help="CDP port (default: 9222)")
+    cdp_parser.add_argument("--no-auto-click", action="store_true", help="Don't auto-click play button")
+    cdp_parser.add_argument("--warmup", action="store_true", help="Use darkdm warmup manifests (for CF sites)")
+    cdp_parser.add_argument("--no-flaresolverr", action="store_true", help="Don't use FlareSolverr for CF bypass")
+    cdp_parser.add_argument("--flaresolverr-url", default="http://localhost:8191/v1", help="FlareSolverr API URL")
+    
+    args = p.parse_args()
+    
+    # Handle cdp-fetch subcommand
+    if args.command == "cdp-fetch":
+        try:
+            # If --warmup, load manifests from darkdm warmup directory
+            if args.warmup:
+                from darkdm import warmup_loader
+                asyncio.run(warmup_loader.warmup_fetch(
+                    page_url=args.page_url,
+                    output=Path(args.output),
+                ))
+            else:
+                asyncio.run(cdp_fetch.cdp_fetch(
+                    page_url=args.page_url,
+                    output=Path(args.output),
+                    cdp_port=args.cdp_port,
+                    auto_click=not args.no_auto_click,
+                    use_flaresolverr=not args.no_flaresolverr,
+                    flaresolverr_url=args.flaresolverr_url,
+                ))
+        except KeyboardInterrupt:
+            print("\n\n⚠️  Cancelled by user")
+            sys.exit(1)
+        except Exception as e:
+            print(f"\n❌ Error: {e}")
+            import traceback
+            traceback.print_exc()
+            sys.exit(1)
+        return
+    
+    # Default: download command
+    if not args.url:
+        p.print_help()
+        sys.exit(1)
+    
+    dm = DarkDM(workers=args.workers, output_dir=args.output,
+                warmup=args.warmup, cf=args.cf)
+
+    if args.clean:
+        slug = re.sub(r"[^a-z0-9]+", "-", args.url.lower().strip("https://"))[:60].strip("-")
+        cache_dir = dm.output_dir / f".darkdm-{slug}"
+        if cache_dir.exists():
+            shutil.rmtree(cache_dir)
+            print(f"🧹 Cleaned cache: {cache_dir}")
+
+    try:
+        asyncio.run(dm.download(args.url, keep=args.keep, clean=args.clean))
+    except KeyboardInterrupt:
+        print("\n\n⚠️  Cancelled by user")
+        sys.exit(1)
+    except RuntimeError as e:
+        print(f"\n❌ {e}")
+        sys.exit(1)
+    except Exception as e:
+        print(f"\n❌ Error: {e}")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
