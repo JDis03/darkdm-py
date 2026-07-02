@@ -367,14 +367,37 @@ class DarkDM:
 
     # ── concat ───────────────────────────────────────────
 
-    def concat_segments(self, work_dir: Path, output_file: Path):
+    def concat_segments(self, work_dir: Path, output_file: Path, segments: list[str]):
+        """
+        Merge downloaded segments in the EXACT order they appear in the M3U8
+        playlist (playback order), NOT alphabetical filename order.
+
+        BUG FIXED: previously used sorted(seg_dir.glob("*.ts")), which is a
+        lexicographic STRING sort. Real segment filenames like
+        'seg-10-v1-a1.ts' sort between 'seg-109-...' and 'seg-110-...'
+        alphabetically, scrambling playback order for any stream with 10+
+        segments — this is what caused movies to "assemble wrong" (parts out
+        of order / stutter / jumps). The `segments` list here comes straight
+        from parsing the M3U8, so it is already in the correct playback
+        order — we just map each entry to its downloaded local file.
+        """
         print("[5/5] Merging with ffmpeg ...")
         seg_dir = work_dir / "segments"
         concat_file = work_dir / "concat.txt"
 
+        missing = []
         with open(concat_file, "w") as f:
-            for ts in sorted(seg_dir.glob("*.ts")):
-                f.write(f"file '{ts.absolute()}'\n")
+            for seg in segments:
+                name = Path(seg.split("?")[0]).name
+                ts = seg_dir / name
+                if ts.exists():
+                    f.write(f"file '{ts.absolute()}'\n")
+                else:
+                    missing.append(name)
+
+        if missing:
+            print(f"  ⚠️  {len(missing)} segment file(s) missing from disk during concat "
+                  f"(will produce a shorter/gapped video): {missing[:5]}{'...' if len(missing) > 5 else ''}")
 
         subprocess.run([
             "ffmpeg", "-y", "-loglevel", "error", "-stats",
@@ -497,7 +520,7 @@ class DarkDM:
             filename = f"{title} ({year}).mp4" if year else f"{title}.mp4"
             output_file = self.output_dir / filename
 
-            self.concat_segments(work_dir, output_file)
+            self.concat_segments(work_dir, output_file, segments)
             final_mb = output_file.stat().st_size / 1024 / 1024
             print(f"\n✅ Done: {output_file}")
             print(f"   Size: {final_mb:.1f} MB  ·  Speed: {mbps:.1f} Mbps")
