@@ -41,56 +41,77 @@ async def solve_cloudflare(url: str, flaresolverr_url: str = "http://localhost:8
 
 
 class CDPClient:
-    """Simple CDP WebSocket client."""
+    """CDP WebSocket client with concurrent request support."""
     
     def __init__(self, ws_url: str):
         self.ws_url = ws_url
         self.ws: Optional[WebSocketClientProtocol] = None
         self.msg_id = 0
-        self.pending_responses = {}
+        self.pending_responses: dict[int, asyncio.Future] = {}
         self.events = []
-        self.lock = asyncio.Lock()  # Serialize WebSocket access
+        self.reader_task: Optional[asyncio.Task] = None
     
     async def connect(self):
-        """Connect to CDP WebSocket."""
+        """Connect to CDP WebSocket and start reader task."""
         self.ws = await websockets.connect(self.ws_url)
+        self.reader_task = asyncio.create_task(self._reader_loop())
     
     async def disconnect(self):
         """Close CDP connection."""
+        if self.reader_task:
+            self.reader_task.cancel()
         if self.ws:
             await self.ws.close()
     
+    async def _reader_loop(self):
+        """Background task that reads from WebSocket and routes responses."""
+        try:
+            while True:
+                msg_text = await self.ws.recv()
+                msg = json.loads(msg_text)
+                
+                if "id" in msg:
+                    # Response to a command
+                    msg_id = msg["id"]
+                    if msg_id in self.pending_responses:
+                        future = self.pending_responses.pop(msg_id)
+                        if "error" in msg:
+                            future.set_exception(RuntimeError(f"CDP error: {msg['error']}"))
+                        else:
+                            future.set_result(msg.get("result", {}))
+                elif "method" in msg:
+                    # Event
+                    self.events.append(msg)
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            print(f"Reader loop error: {e}")
+    
     async def send_command(self, method: str, params: dict = None, timeout: float = 10.0) -> dict:
-        """Send a CDP command and wait for response."""
-        async with self.lock:  # Serialize WebSocket access
-            if not self.ws:
-                raise RuntimeError("Not connected to CDP")
-            
-            self.msg_id += 1
-            msg_id = self.msg_id
-            
-            cmd = {"id": msg_id, "method": method}
-            if params:
-                cmd["params"] = params
-            
-            await self.ws.send(json.dumps(cmd))
-            
-            # Wait for response with matching id
-            start = asyncio.get_event_loop().time()
-            while asyncio.get_event_loop().time() - start < timeout:
-                try:
-                    # Try to read a message (non-blocking via timeout)
-                    msg_text = await asyncio.wait_for(self.ws.recv(), timeout=0.1)
-                    msg = json.loads(msg_text)
-                    
-                    if msg.get("id") == msg_id:
-                        return msg.get("result", {})
-                    elif "method" in msg:
-                        # It's an event, save it
-                        self.events.append(msg)
-                except asyncio.TimeoutError:
-                    continue
-            
+        """Send a CDP command and wait for response (concurrent-safe)."""
+        if not self.ws:
+            raise RuntimeError("Not connected to CDP")
+        
+        self.msg_id += 1
+        msg_id = self.msg_id
+        
+        cmd = {"id": msg_id, "method": method}
+        if params:
+            cmd["params"] = params
+        
+        # Create future for this response
+        future = asyncio.Future()
+        self.pending_responses[msg_id] = future
+        
+        # Send command
+        await self.ws.send(json.dumps(cmd))
+        
+        # Wait for response (reader task will resolve the future)
+        try:
+            result = await asyncio.wait_for(future, timeout=timeout)
+            return result
+        except asyncio.TimeoutError:
+            self.pending_responses.pop(msg_id, None)
             raise TimeoutError(f"CDP command {method} timed out")
     
     async def drain_events(self) -> list:
