@@ -13,3 +13,9 @@ target/
 *.swp
 *.swo
 *~
+
+# Nested repos (reference projects, not real submodules)
+/darkdm/
+/ab-download-manager-ref/
+/ab-download-manager-browser-ref/
+/obscura/
