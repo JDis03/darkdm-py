@@ -550,6 +550,32 @@ async def cdp_fetch(
         # Enable Network domain to capture M3U8
         await client.send_command("Network.enable")
         
+        # If the tab is stuck on a CF challenge, use FlareSolverr to solve it
+        # HEADLESSLY and inject the resulting cf_clearance (+ other) cookies
+        # into THIS Vivaldi/Chromium session via CDP. This lets the real
+        # browser tab pass Cloudflare instantly on the next navigate/reload
+        # instead of relying on the JS challenge running (slow / can re-loop)
+        # or on a human clicking anything.
+        tab_title = best_tab.get("title", "")
+        if use_flaresolverr and ("Just a moment" in tab_title or "Cloudflare" in tab_title):
+            print("🔥 Tab is CF-challenged — solving via FlareSolverr and injecting cookies...")
+            try:
+                solution = await solve_cloudflare(page_url, flaresolverr_url)
+                cf_cookies = solution.get("cookies", [])
+                for cookie in cf_cookies:
+                    try:
+                        await client.send_command("Network.setCookie", {
+                            "name": cookie["name"],
+                            "value": cookie["value"],
+                            "domain": cookie.get("domain", page_host),
+                            "path": cookie.get("path", "/"),
+                        })
+                    except Exception as e:
+                        print(f"  ⚠️  Could not set cookie {cookie.get('name')}: {e}")
+                print(f"✓ Injected {len(cf_cookies)} FlareSolverr cookies into Vivaldi/Chromium")
+            except Exception as e:
+                print(f"⚠️  FlareSolverr solve failed ({e}), falling back to CF-wait")
+        
         # Navigate if not on the exact page
         current_url = best_tab.get("url", "")
         if page_url not in current_url:
