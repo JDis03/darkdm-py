@@ -291,11 +291,10 @@ class DarkDM:
         if not urls:
             return 0, skipped
 
-        headers = {"User-Agent": UA, "Referer": referer}
         timeout = aiohttp.ClientTimeout(total=30)
         connector = aiohttp.TCPConnector(limit=self.workers, limit_per_host=self.workers)
 
-        # Use captured headers from warmup (for CDN auth) + UA + Referer
+        # UA + Referer + any captured warmup headers (for CDN auth)
         headers = {"User-Agent": UA, "Referer": referer}
         if extra_headers:
             headers.update(extra_headers)
@@ -305,11 +304,19 @@ class DarkDM:
                         dynamic_ncols=True, leave=True, mininterval=0.5)
         progress_lock = asyncio.Lock()
 
-        failed = 0
+        # Count segments ACTUALLY written to disk — not len(urls) - failed.
+        # A 404 returns early without incrementing `failed`, so the old
+        # `ok = len(urls) - failed` counted 404'd segments as downloaded. That
+        # inflated the total and made the caller's missing-check pass with 0
+        # missing even when real gaps existed, silently concatenating a movie
+        # with holes instead of prompting a --resume. `written` is the truth.
+        written = 0
+        perma_failed = 0   # 404 / permanent
+        trans_failed = 0   # timeout / transient (retryable via --resume)
         failed_urls: list[str] = []
 
         async def fetch_one(idx: int) -> bool:
-            nonlocal failed
+            nonlocal written, perma_failed, trans_failed
             url = urls[idx]
             out = outputs[idx]
             name = Path(url.split("?")[0]).name
@@ -319,6 +326,7 @@ class DarkDM:
                     async with session.get(url, headers=headers, timeout=timeout) as resp:
                         if resp.status == 404:
                             # Permanent — don't retry
+                            perma_failed += 1
                             failed_urls.append(f"404 {name}")
                             return False
                         resp.raise_for_status()
@@ -326,6 +334,7 @@ class DarkDM:
                         async with aiofiles.open(out, "wb") as f:
                             await f.write(content)
                         async with progress_lock:
+                            written += 1
                             progress.update(1)
                         return True
                 except asyncio.TimeoutError:
@@ -333,6 +342,7 @@ class DarkDM:
                         await asyncio.sleep(2 ** attempt)
                 except aiohttp.ClientError as e:
                     if "404" in str(e):
+                        perma_failed += 1
                         failed_urls.append(f"404 {name}")
                         return False
                     if attempt < 2:
@@ -342,7 +352,7 @@ class DarkDM:
                         await asyncio.sleep(2 ** attempt)
 
             # All retries exhausted (transient failure)
-            failed += 1
+            trans_failed += 1
             failed_urls.append(name)
             return False
 
@@ -351,19 +361,18 @@ class DarkDM:
 
         progress.close()
 
-        # Show summary
-        ok = len(urls) - failed
+        # Show summary (based on real outcomes, so 404s aren't hidden)
+        failed = perma_failed + trans_failed
         if failed:
-            perma = sum(1 for f in failed_urls if f.startswith("404"))
-            trans = failed - perma
             parts = []
-            if perma:
-                parts.append(f"{perma} returned 404 (will never download)")
-            if trans:
-                parts.append(f"{trans} timed out (use --resume to retry)")
+            if perma_failed:
+                parts.append(f"{perma_failed} returned 404 (will never download)")
+            if trans_failed:
+                parts.append(f"{trans_failed} timed out (use --resume to retry)")
             print(f"\n  ⚠️  {failed}/{len(urls)} failed: {', '.join(parts)}")
 
-        return ok, skipped
+        # Return the count of segments genuinely written this run.
+        return written, skipped
 
     # ── concat ───────────────────────────────────────────
 
