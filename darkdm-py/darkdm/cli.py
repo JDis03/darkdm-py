@@ -61,6 +61,36 @@ class DarkDM:
 
     # ── capture ─────────────────────────────────────────
 
+    @staticmethod
+    def _pick_best_stream(streams: list[dict]) -> dict:
+        """Pick the real video HLS manifest from capture.js's stream list.
+
+        capture.js can return ad/tracker URLs mixed in (e.g. a
+        spix.adangle.online entry that isn't even an .m3u8), and their order is
+        not stable — so we must NOT blindly take streams[0]. Preference order:
+          1. a media/variant playlist that carries video (url has 'v1' or
+             'index-v', e.g. index-v1-a1.m3u8) — this is what we actually want
+          2. a master.m3u8 (we'll resolve its best variant later)
+          3. any .m3u8 URL
+          4. fall back to the first entry only if nothing looks like HLS
+        """
+        m3u8s = [s for s in streams if ".m3u8" in s.get("url", "")]
+
+        # 1: video-bearing media playlist
+        for s in m3u8s:
+            u = s["url"].lower()
+            if "v1" in u or "index-v" in u:
+                return s
+        # 2: master playlist
+        for s in m3u8s:
+            if "master" in s["url"].lower():
+                return s
+        # 3: any .m3u8
+        if m3u8s:
+            return m3u8s[0]
+        # 4: nothing HLS-looking — last resort
+        return streams[0]
+
     async def capture_stream(self, url: str, timeout: int = 120,
                               warmup_url: str | None = None) -> dict:
         """Run capture.js subprocess — streams stderr for progress, reads stdout for JSON."""
@@ -122,7 +152,7 @@ class DarkDM:
                     print(f"\n  ⚠️  Malformed JSON from capture.js", file=sys.stderr)
                     continue
                 if data.get("ok") and data.get("streams"):
-                    s = data["streams"][0]
+                    s = self._pick_best_stream(data["streams"])
                     title = data.get("title", "Unknown")
                     year = data.get("year", "")
                     print(f"\r  ✓ Found: {extract_title(title)} ({year or '?'})")
