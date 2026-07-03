@@ -505,8 +505,27 @@ class DarkDM:
                 info_file.write_text(json.dumps(stream))
 
             # 2 — manifest
+            # The M3U8 URL in stream.json has a time-limited token (e.g.
+            # ?t=...&e=43200 → 12 h TTL). If the process was interrupted (SSH
+            # drop, Ctrl-C) and resumed later, the cached URL may 403. Detect
+            # empty/error response and transparently re-capture a fresh URL
+            # instead of dying with a confusing "0 bytes" error.
             print("[2/5] Downloading manifest ...")
-            master = await self.download_manifest(stream["url"], stream["referer"])
+            master = ""
+            try:
+                master = await self.download_manifest(stream["url"], stream["referer"])
+            except Exception:
+                pass  # treat as expired — handled below
+
+            if not master or not master.strip().startswith("#EXTM3U"):
+                if info_file.exists():
+                    # Cached URL is stale — discard it and re-capture
+                    print(f"  ⚠️  Cached manifest URL expired (got {len(master)} bytes) — re-capturing...")
+                    info_file.unlink()
+                    stream = await self.capture_stream(url)
+                    info_file.write_text(json.dumps(stream))
+                    master = await self.download_manifest(stream["url"], stream["referer"])
+
             print(f"  ✓ {len(master)} bytes")
 
             # 3 — variant selection (or detect variant playlist)
@@ -591,6 +610,17 @@ class DarkDM:
 # ─── CLI ─────────────────────────────────────────────────────
 
 def main():
+    # Survive SSH disconnects and terminal closes.
+    # When the controlling terminal disappears (SSH drop, terminal window
+    # closed) the kernel sends SIGHUP to the foreground process group.
+    # Default handler terminates the process — losing the download in progress.
+    # Ignoring it lets the process keep running as an orphan; segments already
+    # on disk are safe (resume works), and the download continues even with no
+    # terminal attached. Output goes nowhere once the terminal is gone, but
+    # the file still lands in -o when it finishes.
+    import signal
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+
     # ── Manual dispatch for "cdp-fetch" subcommand ──────────────────
     # NOTE: argparse subparsers CANNOT coexist with a top-level optional
     # positional ("url", nargs="?") — both compete for arg position 1 and
