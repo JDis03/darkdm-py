@@ -821,8 +821,18 @@ class DarkDM:
             if missing > 0:
                 print(f"  ✓ {total_size / 1024 / 1024:.1f} MB in {elapsed:.0f}s "
                       f"({total_files}/{len(segments)} done, ~{mbps:.1f} Mbps)")
-                print(f"  ⚠️  {missing} segments missing — run again with --resume")
-                return
+                if missing / len(segments) < 0.05:
+                    # Less than 5% missing — proceed to concat with a gap.
+                    # These are usually permanent 404s (dead segment), not
+                    # transient timeouts. concat_segments handles missing
+                    # files gracefully (skips them + reports the gap).
+                    print(f"  ⚠️  {missing}/{len(segments)} segment(s) permanently missing "
+                          f"→ will produce a shorter video ({missing*10:.0f}s gap)")
+                else:
+                    # More than 5% missing — suggest --resume (likely a
+                    # rate-limiting / timeout issue that retrying can fix).
+                    print(f"  ⚠️  {missing} segments missing — run again with --resume")
+                    return
 
             # 5 — concat
             title = extract_title(stream["title"])
