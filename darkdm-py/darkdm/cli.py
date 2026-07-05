@@ -87,19 +87,25 @@ class DarkDM:
         capture.js can return ad/tracker URLs mixed in (e.g. a
         spix.adangle.online entry that isn't even an .m3u8), and their order is
         not stable — so we must NOT blindly take streams[0]. Preference order:
-          1. a media/variant playlist that carries video (url has 'v1' or
-             'index-v', e.g. index-v1-a1.m3u8) — this is what we actually want
+          1. a media/variant playlist that carries video — among multiple,
+             prefer the one with the HIGHEST audio track number (a2 > a1,
+             a3 > a2). On CDNs like vimeos.net, a1 = English and a2 = Spanish.
+             e.g. index-v1-a2.m3u8 preferred over index-v1-a1.m3u8
           2. a master.m3u8 (we'll resolve its best variant later)
           3. any .m3u8 URL
           4. fall back to the first entry only if nothing looks like HLS
         """
         m3u8s = [s for s in streams if ".m3u8" in s.get("url", "")]
 
-        # 1: video-bearing media playlist
-        for s in m3u8s:
-            u = s["url"].lower()
-            if "v1" in u or "index-v" in u:
-                return s
+        # 1: video-bearing media playlist — prefer highest audio track
+        video_streams = [s for s in m3u8s if re.search(r"v1|index-v", s["url"], re.I)]
+        if video_streams:
+            # Extract audio track number (a1, a2...) — higher = later audio
+            def audio_track(s: dict) -> int:
+                m = re.search(r"-a(\d+)", s["url"])
+                return int(m.group(1)) if m else 0
+            return max(video_streams, key=audio_track)
+
         # 2: master playlist
         for s in m3u8s:
             if "master" in s["url"].lower():
