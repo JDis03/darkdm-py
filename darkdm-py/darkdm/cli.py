@@ -87,29 +87,29 @@ class DarkDM:
         capture.js can return ad/tracker URLs mixed in (e.g. a
         spix.adangle.online entry that isn't even an .m3u8), and their order is
         not stable — so we must NOT blindly take streams[0]. Preference order:
-          1. a media/variant playlist that carries video — among multiple,
-             prefer the one with the HIGHEST audio track number (a2 > a1,
-             a3 > a2). On CDNs like vimeos.net, a1 = English and a2 = Spanish.
-             e.g. index-v1-a2.m3u8 preferred over index-v1-a1.m3u8
-          2. a master.m3u8 (we'll resolve its best variant later)
-          3. any .m3u8 URL
-          4. fall back to the first entry only if nothing looks like HLS
+          1. Master playlist (contains language info, multiple audio tracks)
+             This is the BEST choice because it lets us detect and select
+             the correct audio language (Spanish, English, etc.)
+          2. A media/variant playlist (direct segments) — among multiple,
+             prefer the one with the HIGHEST audio track number.
+          3. Any .m3u8 URL
+          4. Fall back to the first entry only if nothing looks like HLS
         """
         m3u8s = [s for s in streams if ".m3u8" in s.get("url", "")]
 
-        # 1: video-bearing media playlist — prefer highest audio track
+        # 1: Master playlist (has audio track metadata)
+        for s in m3u8s:
+            if "master" in s["url"].lower():
+                return s
+
+        # 2: Video-bearing media playlist
         video_streams = [s for s in m3u8s if re.search(r"v1|index-v", s["url"], re.I)]
         if video_streams:
-            # Extract audio track number (a1, a2...) — higher = later audio
             def audio_track(s: dict) -> int:
                 m = re.search(r"-a(\d+)", s["url"])
                 return int(m.group(1)) if m else 0
             return max(video_streams, key=audio_track)
 
-        # 2: master playlist
-        for s in m3u8s:
-            if "master" in s["url"].lower():
-                return s
         # 3: any .m3u8
         if m3u8s:
             return m3u8s[0]
@@ -285,11 +285,39 @@ class DarkDM:
             async with session.get(url, headers=headers) as resp:
                 return await resp.text()
 
-    def parse_master(self, content: str) -> list[dict]:
+    def parse_master(self, content: str) -> tuple[list[dict], list[dict]]:
+        """Parse a master playlist. Returns video variants (sorted desc by
+        bandwidth) AND available audio tracks with language info."""
         variants = []
+        audio_tracks = []
         lines = content.splitlines()
         for i, line in enumerate(lines):
-            if line.startswith("#EXT-X-STREAM-INF:"):
+            if line.startswith("#EXT-X-MEDIA:TYPE=AUDIO"):
+                # Extract NAME, LANGUAGE, URI from attributes.
+                # Parse using regex since attributes can be quoted (NAME="...")
+                # or unquoted (DEFAULT=YES) in the same line.
+                name = ""
+                lang = ""
+                uri = ""
+                default = False
+                for m in re.finditer(r'([A-Z_]+)(?:="([^"]*)"|=(YES))', line):
+                    key = m.group(1)
+                    if key == "NAME":
+                        name = m.group(2) or ""
+                    elif key == "LANGUAGE":
+                        lang = m.group(2) or ""
+                    elif key == "URI":
+                        uri = m.group(2) or ""
+                    elif key == "DEFAULT" and m.group(3) == "YES":
+                        default = True
+                if uri:
+                    audio_tracks.append({
+                        "name": name or lang,
+                        "lang": lang,
+                        "url": uri,
+                        "default": default,
+                    })
+            elif line.startswith("#EXT-X-STREAM-INF:"):
                 m = re.search(r"BANDWIDTH=(\d+)", line)
                 if not m:
                     continue
@@ -300,7 +328,7 @@ class DarkDM:
                         variants.append({"bandwidth": bw, "resolution": res, "url": lines[j].strip()})
                         break
         variants.sort(key=lambda x: x["bandwidth"], reverse=True)
-        return variants
+        return variants, audio_tracks
 
     def parse_variant(self, content: str) -> list[str]:
         return [l.strip() for l in content.splitlines()
@@ -655,43 +683,89 @@ class DarkDM:
 
     # ── concat ───────────────────────────────────────────
 
-    def concat_segments(self, work_dir: Path, output_file: Path, segments: list[str]):
+    def concat_segments(self, work_dir: Path, output_file: Path, segments: list[str],
+                         audio_dir: Path | None = None, audio_segments: list[str] | None = None):
         """
         Merge downloaded segments in the EXACT order they appear in the M3U8
         playlist (playback order), NOT alphabetical filename order.
 
-        BUG FIXED: previously used sorted(seg_dir.glob("*.ts")), which is a
-        lexicographic STRING sort. Real segment filenames like
-        'seg-10-v1-a1.ts' sort between 'seg-109-...' and 'seg-110-...'
-        alphabetically, scrambling playback order for any stream with 10+
-        segments — this is what caused movies to "assemble wrong" (parts out
-        of order / stutter / jumps). The `segments` list here comes straight
-        from parsing the M3U8, so it is already in the correct playback
-        order — we just map each entry to its downloaded local file.
+        When audio_dir is provided (separate language audio track), this
+        function will:
+          1. Concat video segments to a temp file
+          2. Concat audio segments to another temp file
+          3. Mux them with ffmpeg (video from the first, audio from the second)
+
+        This solves the problem of HLS streams where the CDN muxes English
+        into the video segments (index-v1-a2 = video+English) and provides
+        Spanish as a separate audio track (index-a1).
         """
         print("[5/5] Merging with ffmpeg ...")
         seg_dir = work_dir / "segments"
         concat_file = work_dir / "concat.txt"
 
-        missing = []
-        with open(concat_file, "w") as f:
-            for seg in segments:
-                name = Path(seg.split("?")[0]).name
-                ts = seg_dir / name
-                if ts.exists():
-                    f.write(f"file '{ts.absolute()}'\n")
-                else:
-                    missing.append(name)
+        def write_concat(in_segments: list[str], in_dir: Path, out_path: Path) -> list[str]:
+            """Write concat.txt and run ffmpeg concat. Returns missing segment names."""
+            missing = []
+            with open(concat_file, "w") as f:
+                for seg in in_segments:
+                    name = Path(seg.split("?")[0]).name
+                    ts = in_dir / name
+                    if ts.exists():
+                        f.write(f"file '{ts.absolute()}'\n")
+                    else:
+                        missing.append(name)
+            if missing:
+                print(f"  ⚠️  {len(missing)} segment(s) missing — "
+                      f"{'shorter/gapped' if len(missing) < len(in_segments) * 0.05 else 'BAD'} concat")
+            subprocess.run([
+                "ffmpeg", "-y", "-loglevel", "error", "-stats",
+                "-f", "concat", "-safe", "0", "-i", str(concat_file),
+                "-c", "copy", str(out_path),
+            ], check=True)
+            return missing
 
-        if missing:
-            print(f"  ⚠️  {len(missing)} segment file(s) missing from disk during concat "
-                  f"(will produce a shorter/gapped video): {missing[:5]}{'...' if len(missing) > 5 else ''}")
+        if audio_dir and audio_segments:
+            # 1. Concat video to temp file
+            video_temp = work_dir / "video_temp.mp4"
+            write_concat(segments, seg_dir, video_temp)
 
-        subprocess.run([
-            "ffmpeg", "-y", "-loglevel", "error", "-stats",
-            "-f", "concat", "-safe", "0", "-i", str(concat_file),
-            "-c", "copy", str(output_file),
-        ], check=True)
+            # 2. Concat audio to temp file
+            audio_temp = work_dir / "audio_temp.mp4"
+            audio_missing = write_concat(audio_segments, audio_dir, audio_temp)
+
+            # 3. Mux: video from video_temp, audio from audio_temp
+            if not audio_temp.exists():
+                raise RuntimeError("Audio concat produced no output")
+
+            # If video has the original English audio baked in and we're
+            # replacing it with the separate track, use -map to select only
+            # video from the first file and audio from the second.
+            print(f"  🎧 Remuxing with separate audio track...")
+            temp_out = work_dir / "remux_temp.mp4"
+            subprocess.run([
+                "ffmpeg", "-y", "-loglevel", "error", "-stats",
+                "-i", str(video_temp),
+                "-i", str(audio_temp),
+                "-c", "copy",
+                "-map", "0:v:0",    # take video from file 0
+                "-map", "1:a:0",    # take audio from file 1
+                "-shortest",
+                str(temp_out),
+            ], check=True)
+            # Replace output
+            import shutil
+            if temp_out.exists():
+                shutil.move(temp_out, output_file)
+            # Cleanup temps
+            video_temp.unlink(missing_ok=True)
+            audio_temp.unlink(missing_ok=True)
+            return
+        else:
+            # Standard concat: just video (no separate audio track)
+            missing = write_concat(segments, seg_dir, output_file)
+            if missing:
+                print(f"  ⚠️  {len(missing)} segment file(s) missing from disk during concat "
+                      f"(will produce a shorter/gapped video): {missing[:5]}{'...' if len(missing) > 5 else ''}")
 
     # ── main flow ────────────────────────────────────────
 
@@ -785,13 +859,23 @@ class DarkDM:
             base_url = stream["url"].rsplit("/", 1)[0]
             segments: list = []
 
+            audio_segments_extra: list = []
+            extra = stream.get("headers", {})
+            audio_base_url: str = ""
+
             if "#EXT-X-STREAM-INF" in master:
-                # Master playlist — pick best variant
-                variants = self.parse_master(master)
+                # Master playlist — pick best variant + preferred audio
+                variants, audio_tracks = self.parse_master(master)
                 if not variants:
                     raise RuntimeError("No HLS variants found in master")
                 best = variants[0]
-                print(f"  ✓ Master: {best['bandwidth']:,} bps ({best['resolution']})")
+                lang_info = ""
+                if audio_tracks:
+                    lang_info = f" · audio: {audio_tracks[0]['name']} ({audio_tracks[0]['lang']})"
+                    if len(audio_tracks) > 1:
+                        all_audio = ", ".join(f"{t['name']} ({t['lang']})" for t in audio_tracks)
+                        lang_info = f" · tracks: {all_audio}"
+                print(f"  ✓ Master: {best['bandwidth']:,} bps ({best['resolution']}){lang_info}")
 
                 variant_url = best["url"]
                 if not variant_url.startswith("http"):
@@ -801,15 +885,43 @@ class DarkDM:
                 segments = self.parse_variant(variant_text)
                 base_url = variant_url.rsplit("/", 1)[0]
                 print(f"  ✓ {len(segments)} segments in variant")
+
+                # Pick audio track (default = first track, usually Spanish)
+                if audio_tracks:
+                    # Prefer DEFAULT=YES or first track (Spanish is typically default)
+                    audio_trk = audio_tracks[0]  # master returns in order, first is DEFAULT=YES
+                    if audio_trk.get("url"):
+                        audio_url = audio_trk["url"]
+                        if not audio_url.startswith("http"):
+                            audio_url = f"{base_url.rsplit('/', 1)[0]}/{audio_url}"
+                        try:
+                            audio_text = await self.download_manifest(audio_url, stream["referer"])
+                            audio_segments = self.parse_variant(audio_text)
+                            audio_base_url = audio_url.rsplit("/", 1)[0]
+                            if audio_segments:
+                                audio_segments_extra = audio_segments
+                                print(f"  ✓ Audio \"{audio_trk['name']}\": {len(audio_segments)} segments")
+                        except Exception as e:
+                            print(f"  ⚠️  Could not download audio track \"{audio_trk['name']}\": {e}")
             else:
                 # Already a variant playlist — use directly
                 print("  ✓ Variant playlist (no master)")
                 segments = self.parse_variant(master)
 
-            # 4 — download
+            # 4 — download video
             t0 = datetime.now()
-            extra = stream.get("headers", {})
             downloaded, skipped = await self.download_segments(segments, base_url, stream["referer"], work_dir, extra)
+
+            # 4b — download audio if separate track requested
+            audio_downloaded = 0
+            audio_work_dir = None
+            if audio_segments_extra:
+                audio_work_dir = work_dir / "audio"
+                print(f"  🎧 Downloading {len(audio_segments_extra)} audio segments...")
+                audio_downloaded, _ = await self.download_segments(
+                    audio_segments_extra, audio_base_url,
+                    stream["referer"], audio_work_dir, extra
+                )
             elapsed = (datetime.now() - t0).total_seconds()
 
             # Stats
@@ -840,7 +952,8 @@ class DarkDM:
             filename = f"{title} ({year}).mp4" if year else f"{title}.mp4"
             output_file = self.output_dir / filename
 
-            self.concat_segments(work_dir, output_file, segments)
+            self.concat_segments(work_dir, output_file, segments,
+                                   audio_dir=audio_work_dir, audio_segments=audio_segments_extra)
             final_mb = output_file.stat().st_size / 1024 / 1024
             print(f"\n✅ Done: {output_file}")
             print(f"   Size: {final_mb:.1f} MB  ·  Speed: {mbps:.1f} Mbps")
