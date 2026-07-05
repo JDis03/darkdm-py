@@ -6,6 +6,7 @@ DarkDM — Fast HLS downloader CLI
 import argparse
 import asyncio
 import json
+import logging
 import os
 import re
 import shutil
@@ -51,13 +52,31 @@ def extract_title(text: str) -> str:
 
 class DarkDM:
     def __init__(self, workers: int = 16, output_dir: str = "~/Descargas/DarkDM",
-                 warmup: bool = False, cf: bool = False):
+                 warmup: bool = False, cf: bool = False, debug: bool = False):
         self.workers = workers
         self.output_dir = Path(output_dir).expanduser()
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.warmup = warmup
         self.cf = cf
+        self.debug = debug
+        self.log: logging.Logger | None = None
         self.warmup_dir = Path.home() / ".config/darkdm/warmup"
+
+    def _setup_log(self, work_dir: Path):
+        """Write per-download debug log to work_dir/download.log."""
+        if not self.debug:
+            return
+        log_path = work_dir / "download.log"
+        self.log = logging.getLogger(f"darkdm.{work_dir.name}")
+        self.log.setLevel(logging.DEBUG)
+        fh = logging.FileHandler(log_path, mode="w")
+        fh.setLevel(logging.DEBUG)
+        fmt = logging.Formatter("%(asctime)s.%(msecs)03d %(levelname)-5s %(message)s",
+                                datefmt="%H:%M:%S")
+        fh.setFormatter(fmt)
+        self.log.handlers.clear()
+        self.log.addHandler(fh)
+        self.log.debug("Debug log started — work_dir: %s", work_dir)
 
     # ── capture ─────────────────────────────────────────
 
@@ -483,12 +502,132 @@ class DarkDM:
             failed_urls.append(name)
             return False
 
+        # ── Worker pool (like IDM) ─────────────────────────────────────────
+        # Instead of asyncio.gather (all tasks at once, each pinned to one
+        # segment), we use a producer-consumer pattern:
+        #
+        #   - A shared Queue holds all pending segment indices.
+        #   - Workers pull from the queue as they finish segments.
+        #   - Workers stagger their start (STAGGER_MS) so they don't all hit
+        #     the CDN simultaneously (avoids burst rate-limiting).
+        #
+        # This prevents the "all workers slow simultaneously" problem that
+        # asyncio.gather() has: in gather, all N tasks fire at the same time;
+        # if the CDN rate-limits all N, they retry in lockstep with the same
+        # backoff, hitting the CDN in bursts again and again. With a queue,
+        # workers finish at different rates and naturally desynchronize.
+        #
+        # fetch_one() is changed to an inner _worker() that loops pulling
+        # from the queue — it succeeds on one segment and immediately picks
+        # up the next, keeping throughput at the CDN's limit without bursting.
+        STAGGER_MS = 50  # delay between worker starts (avoids CDN burst)
+
+        job_queue: asyncio.Queue = asyncio.Queue()
+        for i in range(len(urls)):
+            job_queue.put_nowait(i)
+
+        async def _worker(wid: int) -> None:
+            nonlocal written, perma_failed, trans_failed
+            while not job_queue.empty():
+                idx = await job_queue.get()
+                url  = urls[idx]
+                out  = outputs[idx]
+                name = Path(url.split("?")[0]).name
+                timeout_secs = TIMEOUT_START
+
+                for attempt in range(MAX_ATTEMPTS):
+                    await maybe_throttle()
+
+                    async with semaphore:
+                        try:
+                            t = aiohttp.ClientTimeout(total=timeout_secs)
+                            async with session.get(url, headers=headers, timeout=t) as resp:
+
+                                if resp.status == 404:
+                                    if self.log:
+                                        self.log.debug("[%s] 404 permanent skip", name)
+                                    perma_failed += 1
+                                    failed_urls.append(f"404 {name}")
+                                    break  # out of for attempt
+
+                                if resp.status in (429, 503):
+                                    await record_failure(is_timeout=False)
+                                    backoff = min(RATE_LIMIT_PAUSE + BASE_BACKOFF * attempt, MAX_BACKOFF)
+                                    if self.log:
+                                        self.log.debug("[%s] HTTP %d attempt %d/%d pause %.0fs",
+                                                       name, resp.status, attempt + 1, MAX_ATTEMPTS, backoff)
+                                    await asyncio.sleep(backoff)
+                                    continue
+
+                                resp.raise_for_status()
+                                content = await resp.read()
+                                async with aiofiles.open(out, "wb") as f:
+                                    await f.write(content)
+                                await record_success()
+                                async with progress_lock:
+                                    written += 1
+                                    progress.update(1)
+                                if self.log and attempt > 0:
+                                    self.log.debug("[%s] OK on attempt %d/%d", name, attempt + 1, MAX_ATTEMPTS)
+                                break  # out of for attempt (success)
+
+                        except asyncio.TimeoutError:
+                            if self.log:
+                                self.log.debug("[%s] timeout %.0fs attempt %d/%d → grow to %.0fs",
+                                               name, timeout_secs, attempt + 1, MAX_ATTEMPTS,
+                                               min(timeout_secs * 1.5, TIMEOUT_CAP))
+                            await record_failure(is_timeout=True)
+                            timeout_secs = min(timeout_secs * 1.5, TIMEOUT_CAP)
+
+                        except aiohttp.ClientError as e:
+                            if "404" in str(e):
+                                if self.log:
+                                    self.log.debug("[%s] 404 caught — permanent", name)
+                                perma_failed += 1
+                                failed_urls.append(f"404 {name}")
+                                break
+                            if self.log:
+                                self.log.debug("[%s] ClientError attempt %d/%d: %.60s",
+                                               name, attempt + 1, MAX_ATTEMPTS, str(e))
+                            await record_failure(is_timeout=False)
+
+                        except Exception as e:
+                            if self.log:
+                                self.log.debug("[%s] Exception attempt %d/%d: %.60s",
+                                               name, attempt + 1, MAX_ATTEMPTS, str(e))
+                            await record_failure(is_timeout=False)
+
+                    # Exponential backoff (outside semaphore so other workers
+                    # can use the slot while we sleep)
+                    backoff = min(BASE_BACKOFF * (2 ** attempt), MAX_BACKOFF)
+                    if self.log and attempt < MAX_ATTEMPTS - 1:
+                        self.log.debug("[%s] sleep %.1fs before attempt %d",
+                                       name, backoff, attempt + 2)
+                    await asyncio.sleep(backoff)
+
+                # for loop exhausted (all attempts failed)
+                else:
+                    trans_failed += 1
+                    failed_urls.append(name)
+                    if self.log:
+                        self.log.debug("[%s] ALL %d attempts exhausted", name, MAX_ATTEMPTS)
+
         async with aiohttp.ClientSession(connector=connector) as session:
-            await asyncio.gather(*[fetch_one(i) for i in range(len(urls))])
+            n_w = active_workers[0]
+            workers = [asyncio.create_task(_worker(w)) for w in range(n_w)]
+            # Stagger: avoid all workers hitting CDN simultaneously
+            for i in range(n_w):
+                workers[i] = asyncio.create_task(_worker(i))
+                if i < n_w - 1:
+                    await asyncio.sleep(STAGGER_MS / 1000)
+            if workers:
+                await asyncio.gather(*workers)
 
         progress.close()
         if active_workers[0] < self.workers:
             print(f"  ℹ️  Workers auto-reduced to {active_workers[0]} due to CDN throttling")
+            if self.log:
+                self.log.info("Workers auto-reduced to %d (started %d)", active_workers[0], self.workers)
 
         # Show summary
         failed = perma_failed + trans_failed
@@ -499,7 +638,13 @@ class DarkDM:
             if trans_failed:
                 parts.append(f"{trans_failed} timed out after {MAX_ATTEMPTS} attempts")
             print(f"\n  ⚠️  {failed}/{len(urls)} failed: {', '.join(parts)}")
+            if self.log:
+                self.log.warning("Failed: %d/%d (%d permanent, %d transient)",
+                                 failed, len(urls), perma_failed, trans_failed)
 
+        if self.log:
+            self.log.info("Done: %d downloaded, %d cached, %d total",
+                          written, skipped, len(segments))
         return written, skipped
 
     # ── concat ───────────────────────────────────────────
@@ -558,6 +703,9 @@ class DarkDM:
 
         seg_dir = work_dir / "segments"
         seg_dir.mkdir(parents=True, exist_ok=True)
+
+        # Debug log for this session (track throttle, retries, etc.)
+        self._setup_log(work_dir)
 
         # These will be set during the flow, checked in finally
         segments: list = []
@@ -734,6 +882,7 @@ def main():
         cdp_p.add_argument("--warmup", action="store_true", help="Use darkdm warmup manifests (for CF sites)")
         cdp_p.add_argument("--no-flaresolverr", action="store_true", help="Don't use FlareSolverr for CF bypass")
         cdp_p.add_argument("--flaresolverr-url", default="http://localhost:8191/v1", help="FlareSolverr API URL")
+        cdp_p.add_argument("--debug", action="store_true", help="Write debug log")
         args = cdp_p.parse_args(sys.argv[2:])
         try:
             # If --warmup, load manifests from darkdm warmup directory
@@ -802,6 +951,8 @@ CDP-based segment capture (for existing Chrome tab):
                    help="Read manifests from darkdm warmup cache (skip capture.js)")
     p.add_argument("--cf", action="store_true",
                    help="Auto-handle Cloudflare via Chrome CDP warmup")
+    p.add_argument("--debug", action="store_true",
+                   help="Write detailed download.log (throttle, retries, speed)")
     args = p.parse_args()
     
     if not args.url:
@@ -809,7 +960,7 @@ CDP-based segment capture (for existing Chrome tab):
         sys.exit(1)
     
     dm = DarkDM(workers=args.workers, output_dir=args.output,
-                warmup=args.warmup, cf=args.cf)
+                warmup=args.warmup, cf=args.cf, debug=args.debug)
 
     if args.clean:
         slug = re.sub(r"[^a-z0-9]+", "-", args.url.lower().strip("https://"))[:60].strip("-")
