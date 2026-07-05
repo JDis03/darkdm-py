@@ -344,7 +344,7 @@ class DarkDM:
         Returns (downloaded, skipped).
         """
         seg_dir = work_dir / "segments"
-        seg_dir.mkdir(exist_ok=True)
+        seg_dir.mkdir(parents=True, exist_ok=True)
 
         print(f"[4/5] Downloading {len(segments)} segments ({self.workers} workers) ...")
 
@@ -730,8 +730,11 @@ class DarkDM:
             write_concat(segments, seg_dir, video_temp)
 
             # 2. Concat audio to temp file
+            # NOTE: download_segments stores files in work_dir/segments/,
+            # so we must look in audio_dir/segments/, not audio_dir/ directly.
+            audio_seg_dir = audio_dir / "segments"
             audio_temp = work_dir / "audio_temp.mp4"
-            audio_missing = write_concat(audio_segments, audio_dir, audio_temp)
+            audio_missing = write_concat(audio_segments, audio_seg_dir, audio_temp)
 
             # 3. Mux: video from video_temp, audio from audio_temp
             if not audio_temp.exists():
