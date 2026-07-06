@@ -736,6 +736,11 @@ class DarkDM:
             if count == 0:
                 raise RuntimeError(
                     f"No segment files found in {file_dir} — cannot build M3U8")
+            # CRITICAL: without #EXT-X-ENDLIST, ffmpeg's HLS demuxer treats this
+            # as a LIVE playlist and periodically re-polls the .m3u8 file waiting
+            # for new segments that will never appear — it hangs forever after
+            # the initial buffered window (looks like a "stuck at frame X" freeze).
+            lines.append("#EXT-X-ENDLIST")
             with open(out_path, "w") as f:
                 f.write("\n".join(lines) + "\n")
             return count
@@ -764,6 +769,7 @@ class DarkDM:
                 "-map", "0:v:0",
                 "-map", "1:a:0",
                 "-shortest",
+                "-movflags", "+faststart",
                 str(temp_out),
             ], check=True)
             if temp_out.exists():
@@ -775,7 +781,9 @@ class DarkDM:
         subprocess.run([
             "ffmpeg", "-y", "-loglevel", "error", "-stats",
             "-i", str(m3u8_video),
-            "-c", "copy", str(output_file),
+            "-c", "copy",
+            "-movflags", "+faststart",
+            str(output_file),
         ], check=True)
 
     # ── main flow ────────────────────────────────────────
