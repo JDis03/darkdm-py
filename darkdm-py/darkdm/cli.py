@@ -745,14 +745,53 @@ class DarkDM:
                 f.write("\n".join(lines) + "\n")
             return count
 
+        def seg_number(seg: str) -> int | None:
+            """Extract the numeric segment index from a URL/filename like
+            '.../seg-123-v1-a2.ts' -> 123. Returns None if unparseable."""
+            m = re.search(r"seg-(\d+)-", Path(seg.split("?")[0]).name)
+            return int(m.group(1)) if m else None
+
         m3u8_video = work_dir / "local_video.m3u8"
         if audio_dir and audio_segments:
             # ── Separate audio track (language selection) ─────────────────
             audio_seg_dir = audio_dir / "segments"
             m3u8_audio = work_dir / "local_audio.m3u8"
 
-            write_local_m3u8(segments, seg_dir, m3u8_video)
-            write_local_m3u8(audio_segments, audio_seg_dir, m3u8_audio)
+            # CRITICAL: video and audio segments are read INDEPENDENTLY by
+            # ffmpeg's HLS demuxer, matched by PLAYLIST POSITION, not by
+            # segment number. If segment N is missing from only ONE track
+            # (e.g. audio), naively skipping it there shifts every
+            # subsequent audio segment one slot earlier relative to video —
+            # NOT a detectable PTS gap (each track's own internal PTS stays
+            # perfectly continuous), just a silent, PERMANENT desync from
+            # that point to the end of the file. Confirmed with a controlled
+            # test: dropping segment 5 from a 10-segment audio track made
+            # segment 6's real audio content play 10s early, staying offset
+            # for every later segment too.
+            #
+            # Fix: only include segment NUMBERS present on disk for BOTH
+            # tracks. A segment missing from either side is dropped from
+            # BOTH, so video and audio always advance in lockstep.
+            video_present = {n for s in segments
+                              if (n := seg_number(s)) is not None
+                              and (seg_dir / Path(s.split("?")[0]).name).exists()}
+            audio_present = {n for s in audio_segments
+                              if (n := seg_number(s)) is not None
+                              and (audio_seg_dir / Path(s.split("?")[0]).name).exists()}
+            common = video_present & audio_present
+            dropped_v = video_present - common
+            dropped_a = audio_present - common
+            if dropped_v or dropped_a:
+                print(f"  ⚠️  Aligning tracks: dropping {len(dropped_v)} video-only"
+                      f" + {len(dropped_a)} audio-only segment(s) to keep A/V in sync"
+                      f" (segments present in only one track cause permanent"
+                      f" desync from that point on, not a simple gap)")
+
+            segments_aligned = [s for s in segments if seg_number(s) in common]
+            audio_segments_aligned = [s for s in audio_segments if seg_number(s) in common]
+
+            write_local_m3u8(segments_aligned, seg_dir, m3u8_video)
+            write_local_m3u8(audio_segments_aligned, audio_seg_dir, m3u8_audio)
 
             # ffmpeg HLS demuxer reads both .m3u8 files.
             # Stream 0 = video M3U8 → take video track (0:v:0)

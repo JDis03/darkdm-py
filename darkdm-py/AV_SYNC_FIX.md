@@ -121,10 +121,103 @@ Test end-to-end completo (`darkdm-py <url> -o ...`), película real de 114 min:
 | Gaps anómalos | 2 de 294,519 paquetes (ambos redondeo, no reales) |
 | Segmentos faltantes | 2/686 audio (<0.3%, bajo el umbral de auto-concat) |
 
-## Lección aprendida
+## Lección aprendida (bug #1)
 Cuando ffmpeg parece "colgarse" o "ir muy lento" en un demuxer HLS sobre archivos
 locales completos, **sospechar primero de `#EXT-X-ENDLIST` faltante** antes de
 teorizar sobre PTS/timestamps — el síntoma (congelado en un frame fijo, CPU
 ~0%, siempre el mismo punto) es indistinguible de un problema de sync a simple
 vista, pero el log `-loglevel verbose` lo delata de inmediato (relectura
 periódica del propio archivo `.m3u8`).
+
+---
+
+## Bug #2 (encontrado DESPUÉS del fix de arriba): desync permanente a partir de un punto
+
+### Síntoma
+Usuario reportó: "del min 1:27 perdió la sync" — el archivo sonaba perfecto
+hasta cierto punto, y desde ahí quedaba desincronizado el resto de la
+película (no era un problema puntual, era permanente desde ese punto en
+adelante).
+
+### Root cause
+`write_local_m3u8()` construye el M3U8 de video y el de audio **de forma
+independiente**: recorre `seg_list`, y si el archivo `.ts` no existe en disco,
+simplemente lo **omite** de la lista (no inserta ningún marcador de hueco).
+
+El problema: ffmpeg's HLS demuxer empareja video y audio **por POSICIÓN en la
+playlist**, no por número de segmento. Si el segmento de audio N falta pero
+el de video N existe:
+
+```
+video M3U8:  seg-1, seg-2, seg-3, seg-4, seg-5, seg-6, seg-7, ...
+audio M3U8:  seg-1, seg-2, seg-3, seg-4,        seg-6, seg-7, ...  (falta el 5)
+                                          ↑
+                              posición 5 del audio M3U8 = contenido real de seg-6
+```
+
+A partir de ahí, la posición N del audio M3U8 corresponde al contenido real
+del segmento N+1 (o más, si faltan varios) — el audio queda **permanentemente
+adelantado** ~10s por cada segmento faltante en un solo lado, sin volver a
+alinearse jamás.
+
+**Por qué no se detectaba en los chequeos anteriores**: el PTS interno de
+CADA track por separado sigue siendo perfectamente continuo (el demuxer solo
+concatena lo que está en la lista, sin insertar gaps de tiempo) — el chequeo
+de "gaps anómalos en el PTS" no ve nada raro. Solo se nota comparando el
+CONTENIDO real contra el tiempo real, o —como en este caso— escuchando la
+película.
+
+### Verificación del mecanismo (test controlado)
+Video con 10 segmentos completos, audio con 9 (falta el seg-5):
+- El contenido real del seg-6 (que pertenece a t=50s) apareció sonando en
+  t=40s del output.
+- PTS interno del audio: sin gaps anómalos (parecía perfecto).
+- Esto confirma: el desync es por **desalineación posicional**, no por un
+  gap de tiempo detectable con PTS.
+
+### Fix aplicado (`concat_segments()`, antes de llamar a `write_local_m3u8`)
+Calcular la **intersección** de números de segmento presentes en disco para
+video Y audio, y filtrar ambas listas a esa intersección antes de armar los
+M3U8. Un segmento faltante en cualquiera de los dos lados se descarta de
+**ambos**, así video y audio saltan el mismo hueco juntos (queda un pequeño
+"salto" de contenido de ~10s en ese punto, pero el sync se mantiene perfecto
+antes y después):
+
+```python
+def seg_number(seg: str) -> int | None:
+    m = re.search(r"seg-(\d+)-", Path(seg.split("?")[0]).name)
+    return int(m.group(1)) if m else None
+
+video_present = {n for s in segments if (n := seg_number(s)) is not None
+                  and (seg_dir / Path(s.split("?")[0]).name).exists()}
+audio_present = {n for s in audio_segments if (n := seg_number(s)) is not None
+                  and (audio_seg_dir / Path(s.split("?")[0]).name).exists()}
+common = video_present & audio_present
+
+segments_aligned = [s for s in segments if seg_number(s) in common]
+audio_segments_aligned = [s for s in audio_segments if seg_number(s) in common]
+```
+
+### Verificación final
+Test a escala real (caché con 3 segmentos de video y 4 de audio faltantes,
+distintos entre sí — 7 números distintos en total):
+
+| Métrica | Sin alinear (bug) | Con alineación (fix) |
+|---|---|---|
+| Comportamiento | Desync permanente creciente desde el 1er hueco | 2 saltos limpios de 10.0078s c/u |
+| Diff A/V total (113 min) | (no medido — sería ~70s+ acumulado) | **51ms** |
+
+Re-corrida contra el sitio real con caché casi completa (685/686, 1 segmento
+de video sin par en audio): mensaje `⚠️ Aligning tracks: dropping 1 video-only
++ 0 audio-only segment(s)`, output final con **27ms** de diff A/V en 114 min,
+0 gaps anómalos en el resto del archivo.
+
+## Lección aprendida (bug #2)
+Cuando se arman playlists locales separadas para video y audio a partir de
+archivos ya descargados, **nunca asumir que "faltante = simplemente se
+omite"** — si el emparejamiento final es por posición (como hace el demuxer
+HLS), un hueco de un solo lado desalinea todo lo que viene después de forma
+permanente y silenciosa (el PTS interno de cada track sigue viéndose
+perfecto). Siempre alinear por **identificador de segmento** (número), no por
+índice de lista, antes de construir cualquier playlist que vaya a mux-earse
+con otra.
