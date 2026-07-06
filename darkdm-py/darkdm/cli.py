@@ -686,89 +686,97 @@ class DarkDM:
     def concat_segments(self, work_dir: Path, output_file: Path, segments: list[str],
                          audio_dir: Path | None = None, audio_segments: list[str] | None = None):
         """
-        Merge downloaded segments in the EXACT order they appear in the M3U8
-        playlist (playback order), NOT alphabetical filename order.
+        Merge downloaded segments via ffmpeg's HLS demuxer (NOT -f concat).
 
-        When audio_dir is provided (separate language audio track), this
-        function will:
-          1. Concat video segments to a temp file
-          2. Concat audio segments to another temp file
-          3. Mux them with ffmpeg (video from the first, audio from the second)
+        WHY HLS demuxer vs the old concat approach:
+        - The old `-f concat` preserves each segment's internal PTS timestamps.
+          Separate audio tracks (index-a1.m3u8) and video tracks (index-v1-a2.m3u8)
+          often have different PTS bases → audio/video desync.
+        - ffmpeg's HLS demuxer (`-i local.m3u8`) aligns by playlist POSITION
+          (#EXTINF durations), NOT by internal PTS — exactly what the browser
+          player does. Result: perfect A/V sync every time.
 
-        This solves the problem of HLS streams where the CDN muxes English
-        into the video segments (index-v1-a2 = video+English) and provides
-        Spanish as a separate audio track (index-a1).
+        Flow:
+        1. Write a local .m3u8 file pointing each segment to its local path.
+        2. ffmpeg -i local.m3u8 -c copy output.mp4  (HLS demuxer handles sync)
+        3. If separate audio: write two .m3u8 files, mux both with -map
+
+        Segments are listed in the SAME ORDER as the parsed M3U8 (non-CF flow)
+        or enumerate(segments) order (CF flow) — NOT filesystem glob order.
+        Missing segments are skipped (ffmpeg inserts a natural gap).
         """
-        print("[5/5] Merging with ffmpeg ...")
+        print("[5/5] Merging with ffmpeg (HLS demuxer) ...")
         seg_dir = work_dir / "segments"
-        concat_file = work_dir / "concat.txt"
 
-        def write_concat(in_segments: list[str], in_dir: Path, out_path: Path) -> list[str]:
-            """Write concat.txt and run ffmpeg concat. Returns missing segment names."""
+        def write_local_m3u8(seg_list: list[str], file_dir: Path,
+                             out_path: Path) -> int:
+            """Write a valid HLS .m3u8 that maps each segment URL to its
+            local file on disk. Returns the number of segments included."""
+            lines = [
+                "#EXTM3U",
+                "#EXT-X-VERSION:3",
+                "#EXT-X-PLAYLIST-TYPE:VOD",
+                "#EXT-X-TARGETDURATION:10",
+            ]
+            count = 0
             missing = []
-            with open(concat_file, "w") as f:
-                for seg in in_segments:
-                    name = Path(seg.split("?")[0]).name
-                    ts = in_dir / name
-                    if ts.exists():
-                        f.write(f"file '{ts.absolute()}'\n")
-                    else:
-                        missing.append(name)
+            for seg in seg_list:
+                name = Path(seg.split("?")[0]).name
+                ts = file_dir / name
+                if ts.exists():
+                    lines.append(f"#EXTINF:10.000,")
+                    lines.append(str(ts.absolute()))
+                    count += 1
+                else:
+                    missing.append(name)
             if missing:
-                print(f"  ⚠️  {len(missing)} segment(s) missing — "
-                      f"{'shorter/gapped' if len(missing) < len(in_segments) * 0.05 else 'BAD'} concat")
-            subprocess.run([
-                "ffmpeg", "-y", "-loglevel", "error", "-stats",
-                "-f", "concat", "-safe", "0", "-i", str(concat_file),
-                "-c", "copy", str(out_path),
-            ], check=True)
-            return missing
+                label = "video" if file_dir == seg_dir else "audio"
+                print(f"  ⚠️  {len(missing)} segment(s) missing in {label}"
+                      f" — {'shorter output' if len(missing) < len(seg_list) * 0.05 else 'may be short/sync-affected'}")
+            if count == 0:
+                raise RuntimeError(
+                    f"No segment files found in {file_dir} — cannot build M3U8")
+            with open(out_path, "w") as f:
+                f.write("\n".join(lines) + "\n")
+            return count
 
+        m3u8_video = work_dir / "local_video.m3u8"
         if audio_dir and audio_segments:
-            # 1. Concat video to temp file
-            video_temp = work_dir / "video_temp.mp4"
-            write_concat(segments, seg_dir, video_temp)
-
-            # 2. Concat audio to temp file
-            # NOTE: download_segments stores files in work_dir/segments/,
-            # so we must look in audio_dir/segments/, not audio_dir/ directly.
+            # ── Separate audio track (language selection) ─────────────────
             audio_seg_dir = audio_dir / "segments"
-            audio_temp = work_dir / "audio_temp.mp4"
-            audio_missing = write_concat(audio_segments, audio_seg_dir, audio_temp)
+            m3u8_audio = work_dir / "local_audio.m3u8"
 
-            # 3. Mux: video from video_temp, audio from audio_temp
-            if not audio_temp.exists():
-                raise RuntimeError("Audio concat produced no output")
+            write_local_m3u8(segments, seg_dir, m3u8_video)
+            write_local_m3u8(audio_segments, audio_seg_dir, m3u8_audio)
 
-            # If video has the original English audio baked in and we're
-            # replacing it with the separate track, use -map to select only
-            # video from the first file and audio from the second.
-            print(f"  🎧 Remuxing with separate audio track...")
+            # ffmpeg HLS demuxer reads both .m3u8 files.
+            # Stream 0 = video M3U8 → take video track (0:v:0)
+            # Stream 1 = audio M3U8 → take audio track (1:a:0)
+            # -shortest makes output length = shorter of the two.
+            # ffmpeg aligns by #EXTINF playlist order, NOT internal PTS.
+            print(f"  🎧 Remuxing video + separate audio via HLS demuxer...")
             temp_out = work_dir / "remux_temp.mp4"
             subprocess.run([
                 "ffmpeg", "-y", "-loglevel", "error", "-stats",
-                "-i", str(video_temp),
-                "-i", str(audio_temp),
+                "-i", str(m3u8_video),
+                "-i", str(m3u8_audio),
                 "-c", "copy",
-                "-map", "0:v:0",    # take video from file 0
-                "-map", "1:a:0",    # take audio from file 1
+                "-map", "0:v:0",
+                "-map", "1:a:0",
                 "-shortest",
                 str(temp_out),
             ], check=True)
-            # Replace output
-            import shutil
             if temp_out.exists():
                 shutil.move(temp_out, output_file)
-            # Cleanup temps
-            video_temp.unlink(missing_ok=True)
-            audio_temp.unlink(missing_ok=True)
             return
-        else:
-            # Standard concat: just video (no separate audio track)
-            missing = write_concat(segments, seg_dir, output_file)
-            if missing:
-                print(f"  ⚠️  {len(missing)} segment file(s) missing from disk during concat "
-                      f"(will produce a shorter/gapped video): {missing[:5]}{'...' if len(missing) > 5 else ''}")
+
+        # ── Standard: video-only (no separate audio track) ────────────────
+        write_local_m3u8(segments, seg_dir, m3u8_video)
+        subprocess.run([
+            "ffmpeg", "-y", "-loglevel", "error", "-stats",
+            "-i", str(m3u8_video),
+            "-c", "copy", str(output_file),
+        ], check=True)
 
     # ── main flow ────────────────────────────────────────
 
