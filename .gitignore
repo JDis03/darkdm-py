@@ -1,3 +1,4 @@
+# Python
 __pycache__/
 *.pyc
 *.pyo
@@ -6,16 +7,13 @@ build/
 dist/
 venv/
 .venv/
+
+# Temp / OS
 *.log
 .DS_Store
-node_modules/
-target/
 *.swp
 *.swo
 *~
 
-# Nested repos (reference projects, not real submodules)
-/darkdm/
-/ab-download-manager-ref/
-/ab-download-manager-browser-ref/
-/obscura/
+# Rust (reference only)
+target/
