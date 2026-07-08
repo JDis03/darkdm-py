@@ -1,123 +1,109 @@
-# DarkDM-PY — Fast HLS Downloader
+# darkdm-py
 
-CLI Python para descargar videos HLS (M3U8) con async downloads paralelos.
+> Fast HLS downloader for Linux — multi-threaded, with optional Chrome CDP capture for Cloudflare-protected sites.
 
-## ✨ Características
+[![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Made with Python](https://img.shields.io/badge/made%20with-%F0%9F%90%8D%20python-1f425f.svg)](https://www.python.org/)
 
-- ✅ **Async downloads** — 16 workers paralelos por defecto
-- ✅ **Progress bar** — tqdm con velocidad en tiempo real
-- ✅ **Auto-detect calidad** — selecciona automáticamente la mejor resolución
-- ✅ **Reusa capture.js** — flow probado de v1 (85 Mbps baseline)
-- ✅ **Simple** — 200 líneas de Python vs 2000+ de Rust
+A focused Python CLI for downloading HLS streams (`.m3u8`) from video sites. Async workers for parallel segment download, automatic best-quality selection, multi-audio language support, and clean MP4 remux with proper seek (faststart) and A/V alignment.
 
-## 📦 Instalación
+## Features
+
+- **Multi-threaded downloads** — 16 async workers by default, configurable
+- **Auto-quality selection** — parses `master.m3u8` and picks the highest-bandwidth variant that has video
+- **Audio language selection** — when multiple audio tracks are present, downloads the preferred one (highest bandwidth by default) and muxes it into the final MP4
+- **A/V alignment** — segments present in both video and audio are aligned by segment number (not playlist position) so a missing segment in one track never permanently drifts the other
+- **Faststart output** — `moov` atom at the front of the file, so HTTP streamers (Jellyfin, Plex) can seek without re-downloading
+- **Expired manifest retry** — when the server invalidates a token mid-download, it re-fetches the manifest and continues without losing progress
+- **Cloudflare bypass** — `--cf` flag opens the URL in your real browser (Chrome via CDP) to warm up cookies, then uses those cookies for the rest of the flow
+- **Resumable cache** — every download is cached under `.darkdm-<slug>/` next to the output, so re-running after a crash picks up where it left off
+- **Detailed logging** — `--debug` writes `download.log` next to the cache with throttle events, retries, and per-segment timings
+
+## Installation
 
 ```bash
+git clone https://github.com/JDis03/darkdm-py.git
 cd darkdm-py
-sudo ln -sf $(pwd)/darkdm/cli.py /usr/local/bin/darkdm-py
-sudo chmod +x /usr/local/bin/darkdm-py
+pipx install .
 ```
 
-## 🚀 Uso
+Or just `pip install --user .` if you don't use pipx. After install, `darkdm-py` is on your PATH.
 
-### Básico
+**Prerequisites:**
+- Python 3.9+
+- `ffmpeg` on `$PATH`
+- (Optional, for `--cf`) Google Chrome or Chromium on `$PATH`
+
+## Usage
+
+### Basic
 
 ```bash
-darkdm-py 'https://lamovie.org/peliculas/12-monos-1995/'
+darkdm-py 'https://example.com/some-movie-page'
 ```
 
-### Con opciones
+By default output goes to `~/Descargas/DarkDM/`. Re-running with the same URL resumes from cache.
+
+### Common options
 
 ```bash
-# 8 workers (más lento pero menos agresivo)
+# 8 workers (gentler on the source)
 darkdm-py <url> -w 8
 
-# Directorio de salida personalizado
+# Custom output dir
 darkdm-py <url> -o ~/Videos
 
-# Combinado
-darkdm-py <url> -w 16 -o ~/Descargas/Peliculas
+# Cloudflare-protected sites: warm up a real browser first
+darkdm-py <url> --cf
+
+# Re-download everything from scratch (ignore cache)
+darkdm-py <url> --clean
+
+# Verbose per-segment log (download.log next to the cache)
+darkdm-py <url> --debug
+
+darkdm-py --help   # full list
 ```
 
-### Ayuda
-
-```bash
-darkdm-py --help
-```
-
-## 📊 Performance
-
-**Test**: 12 Monos (1995) — 778 segments
-
-| Workers | Velocidad | Tiempo estimado |
-|---------|-----------|-----------------|
-| 8       | ~4 it/s   | ~3 min          |
-| 16      | ~6-7 it/s | ~2 min          |
-
-**Nota**: vimeos.net actualmente throttling (5-7 Mbps vs 85 Mbps baseline 2026-06-29)
-
-## 🔧 Arquitectura
+## Architecture
 
 ```
 darkdm-py <url>
-    ↓
-[1] capture.js → encuentra M3U8
-    ↓
-[2] Download master.m3u8
-    ↓
-[3] Parse variants → selecciona mejor calidad
-    ↓
-[4] Async download segments (16 workers)
-    ↓
-[5] ffmpeg concat → video final
+   │
+   ├─[non-CF]─► capture.js (Chrome via CDP) → page M3U8
+   │              ↓
+   └─[--cf]───► Chrome CDP warmup → cookies → capture.js → page M3U8
+                  ↓
+            Download master.m3u8
+                  ↓
+            Parse variants → pick best video + preferred audio
+                  ↓
+            Async download segments (N workers, throttled, retried)
+                  ↓
+            Align segments by number across video and audio
+                  ↓
+            Build local M3U8 with #EXT-X-ENDLIST
+                  ↓
+            ffmpeg -f hls demux + mux → MP4 with faststart
+                  ↓
+            ~/Descargas/DarkDM/<title>.mp4
 ```
 
-## 🆚 vs Rust CLI
+## Cache and resume
 
-| Aspecto          | Python          | Rust            |
-|------------------|-----------------|-----------------|
-| Compilación      | ❌ No necesita  | ✅ Sí (lento)   |
-| Velocidad        | ~6-7 it/s       | ~6-7 it/s       |
-| Código           | 200 líneas      | 2000+ líneas    |
-| Iteración        | ⚡ Instantánea  | 🐌 Compilar     |
-| Dependencias     | pip install     | cargo build     |
+Every download creates a sibling directory `.darkdm-<slug>/` next to the output. It contains:
+- `master.m3u8`, `media.m3u8`, `audio.m3u8` (the manifests fetched)
+- `segments/*.ts` and `audio/segments/*.ts` (the segment files)
+- `*.log` if `--debug`
 
-**Conclusión**: Python es más fluido para desarrollo rápido, mismo resultado.
+Re-running `darkdm-py <same-url>` skips segments already on disk. Use `--clean` to wipe the cache and force a full re-download.
 
-## 📝 Dependencias
+## Documentation
 
-- Python 3.9+
-- aiohttp (async HTTP)
-- aiofiles (async file I/O)
-- tqdm (progress bars)
-- Node.js (para capture.js)
+- **[STATUS.md](STATUS.md)** — implementation status and architectural decisions
+- **[AV_SYNC_FIX.md](AV_SYNC_FIX.md)** — deep dive on the two A/V sync bugs found and fixed (missing `#EXT-X-ENDLIST` and per-track missing-segment desync)
 
-## 🐛 Troubleshooting
+## License
 
-### Error: "No stream found"
-
-capture.js no encontró M3U8. Posibles causas:
-
-1. **Timeout muy corto** — el sitio es lento
-2. **Cloudflare challenge** — necesita FlareSolverr
-3. **Player no soportado** — capture.js solo detecta ciertos players
-
-### Error: "list index out of range"
-
-capture.js devolvió `streams: []` vacío. Verificar:
-
-```bash
-node /usr/local/lib/darkdm/capture.js '<url>'
-```
-
-### Downloads lentos
-
-vimeos.net actualmente throttling. Soluciones:
-
-1. Usar más workers: `-w 32`
-2. Esperar a que CDN mejore
-3. Probar otro sitio/mirror
-
-## 📄 Licencia
-
-MIT
+MIT — see [LICENSE](LICENSE).
