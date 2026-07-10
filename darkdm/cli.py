@@ -21,6 +21,7 @@ import aiohttp
 from tqdm import tqdm
 
 from . import cdp_fetch
+from .subtitle_fetcher import fetch_subtitles
 
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 
@@ -52,13 +53,15 @@ def extract_title(text: str) -> str:
 
 class DarkDM:
     def __init__(self, workers: int = 16, output_dir: str = "~/Descargas/DarkDM",
-                 warmup: bool = False, cf: bool = False, debug: bool = False):
+                 warmup: bool = False, cf: bool = False, debug: bool = False,
+                 sub_lang: str | None = None):
         self.workers = workers
         self.output_dir = Path(output_dir).expanduser()
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.warmup = warmup
         self.cf = cf
         self.debug = debug
+        self.sub_lang = sub_lang
         self.log: logging.Logger | None = None
         self.warmup_dir = Path.home() / ".config/darkdm/warmup"
 
@@ -684,7 +687,8 @@ class DarkDM:
     # ── concat ───────────────────────────────────────────
 
     def concat_segments(self, work_dir: Path, output_file: Path, segments: list[str],
-                         audio_dir: Path | None = None, audio_segments: list[str] | None = None):
+                         audio_dir: Path | None = None, audio_segments: list[str] | None = None,
+                         sub_path: Path | None = None):
         """
         Merge downloaded segments via ffmpeg's HLS demuxer (NOT -f concat).
 
@@ -796,34 +800,66 @@ class DarkDM:
             # ffmpeg HLS demuxer reads both .m3u8 files.
             # Stream 0 = video M3U8 → take video track (0:v:0)
             # Stream 1 = audio M3U8 → take audio track (1:a:0)
+            # Stream 2 (optional) = .vtt subs → take subtitle track (2:s:0)
             # -shortest makes output length = shorter of the two.
             # ffmpeg aligns by #EXTINF playlist order, NOT internal PTS.
-            print(f"  🎧 Remuxing video + separate audio via HLS demuxer...")
+            # The subs track (.vtt) is much shorter than the video — ffmpeg
+            # holds the last cue visible until the next one arrives, so a
+            # 30-cue subs file covers a 2-hour movie fine when muxed with
+            # the HLS video/audio streams (timestamps are embedded in the
+            # WebVTT cues themselves, not the stream duration).
+            print(f"  🎧 Remuxing video + separate audio via HLS demuxer"
+                  f"{' + subs' if sub_path else ''}...")
             temp_out = work_dir / "remux_temp.mp4"
-            subprocess.run([
+            cmd = [
                 "ffmpeg", "-y", "-loglevel", "error", "-stats",
                 "-i", str(m3u8_video),
                 "-i", str(m3u8_audio),
-                "-c", "copy",
+            ]
+            if sub_path:
+                cmd += ["-i", str(sub_path)]
+            # IMPORTANT: codecs MUST come BEFORE -map options. If -map appears
+            # before -c:s, ffmpeg commits to the input codec (webvtt) and then
+            # errors with "webvtt not supported in MP4 container" because
+            # mov_text is too late.
+            cmd += ["-c", "copy"]
+            if sub_path:
+                # mov_text is the MP4-native subtitle codec (works in VLC,
+                # Jellyfin, Plex, ffmpeg/ffprobe — NOT WebVTT, which MP4
+                # doesn't support natively).
+                cmd += ["-c:s", "mov_text"]
+            cmd += [
                 "-map", "0:v:0",
                 "-map", "1:a:0",
+            ]
+            if sub_path:
+                cmd += ["-map", "2:s:0"]
+            cmd += [
                 "-shortest",
                 "-movflags", "+faststart",
                 str(temp_out),
-            ], check=True)
+            ]
+            subprocess.run(cmd, check=True)
             if temp_out.exists():
                 shutil.move(temp_out, output_file)
             return
 
         # ── Standard: video-only (no separate audio track) ────────────────
         write_local_m3u8(segments, seg_dir, m3u8_video)
-        subprocess.run([
+        cmd = [
             "ffmpeg", "-y", "-loglevel", "error", "-stats",
             "-i", str(m3u8_video),
-            "-c", "copy",
-            "-movflags", "+faststart",
-            str(output_file),
-        ], check=True)
+        ]
+        if sub_path:
+            cmd += ["-i", str(sub_path)]
+            # Codecs BEFORE -map (same reason as the audio branch above:
+            # -c:s mov_text after -map would commit to webvtt input).
+            cmd += ["-c", "copy", "-c:s", "mov_text",
+                    "-map", "0:v:0", "-map", "1:s:0"]
+        else:
+            cmd += ["-c", "copy"]
+        cmd += ["-movflags", "+faststart", str(output_file)]
+        subprocess.run(cmd, check=True)
 
     # ── main flow ────────────────────────────────────────
 
@@ -1010,8 +1046,21 @@ class DarkDM:
             filename = f"{title} ({year}).mp4" if year else f"{title}.mp4"
             output_file = self.output_dir / filename
 
+            # 4c — fetch subtitles (best-effort: if it fails, we just skip them)
+            sub_path: Path | None = None
+            try:
+                sub_path = await fetch_subtitles(
+                    master_url=stream["url"],
+                    referer=stream.get("referer", ""),
+                    work_dir=work_dir,
+                    lang=self.sub_lang,
+                )
+            except Exception as e:
+                print(f"  ⚠️  Subtitles: unexpected error ({type(e).__name__}: {e})")
+
             self.concat_segments(work_dir, output_file, segments,
-                                   audio_dir=audio_work_dir, audio_segments=audio_segments_extra)
+                                   audio_dir=audio_work_dir, audio_segments=audio_segments_extra,
+                                   sub_path=sub_path)
             final_mb = output_file.stat().st_size / 1024 / 1024
             print(f"\n✅ Done: {output_file}")
             print(f"   Size: {final_mb:.1f} MB  ·  Speed: {mbps:.1f} Mbps")
@@ -1140,14 +1189,18 @@ CDP-based segment capture (for existing Chrome tab):
                    help="Auto-handle Cloudflare via Chrome CDP warmup")
     p.add_argument("--debug", action="store_true",
                    help="Write detailed download.log (throttle, retries, speed)")
+    p.add_argument("--lang", metavar="CODE", default=None,
+                   help="Preferred subtitle language (e.g. spa, en, es). "
+                        "Default: track marked default:true (usually Spanish)")
     args = p.parse_args()
-    
+
     if not args.url:
         p.print_help()
         sys.exit(1)
-    
+
     dm = DarkDM(workers=args.workers, output_dir=args.output,
-                warmup=args.warmup, cf=args.cf, debug=args.debug)
+                warmup=args.warmup, cf=args.cf, debug=args.debug,
+                sub_lang=args.lang)
 
     if args.clean:
         slug = re.sub(r"[^a-z0-9]+", "-", args.url.lower().strip("https://"))[:60].strip("-")
